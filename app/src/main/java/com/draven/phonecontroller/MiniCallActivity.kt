@@ -62,6 +62,9 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     private lateinit var liveLine: TextView
     private lateinit var orb: View
     private var orbAnim: ValueAnimator? = null
+    private var orbBaseScale = 0.92f
+    private var orbEnergy = 0f
+    private var orbMode = "idle"
 
     // Neural engine (default) and Android fallback.
     private var ears: Ears? = null
@@ -105,7 +108,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         VoiceModels.warm(this)
         CallMicService.start(this)
         CallAudio.begin(this)
-        mouth = Mouth(this)
+        mouth = Mouth(this).apply { onAudioLevel = { lvl -> if (orbMode == "speaking") updateOrbEnergy(lvl) } }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC)
         else setupEars()
@@ -151,7 +154,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.page))
-            setPadding(dp(20), dp(24), dp(20), dp(20))
+            setPadding(dp(20), dp(24), dp(20), dp(24))
         }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         head.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo) }, LinearLayout.LayoutParams(dp(36), dp(36)))
@@ -201,7 +204,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         typeRow = row
         root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) })
 
-        val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false; setPadding(0, dp(4), 0, dp(4)) }
+        val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false; setPadding(0, dp(8), 0, dp(8)) }
         // 0.3.10: side buttons are white discs with a hairline edge and a soft shadow (they vanished into the page
         // before), each with a 24dp icon centred in a 56dp target; the end button's square is white on red.
         fun round(icon: Int, color: Int?, desc: String, size: Int, click: () -> Unit) = ImageButton(this).apply {
@@ -211,7 +214,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             background = if (color == null) getDrawable(R.drawable.btn_round_side) else GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
             if (color != null) imageTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.card))
             elevation = dp(if (color == null) 1 else 3).toFloat()
-            setOnClickListener { click() }
+            setOnClickListener { Haptics.tap(this); click() }
         }.also { icons.addView(it, LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginStart = dp(CallIcons.GAP_DP); marginEnd = dp(CallIcons.GAP_DP) }) }
         round(R.drawable.ic_keyboard, null, "Type", CallIcons.SIDE_DP) {
             row.visibility = if (row.visibility == View.VISIBLE) View.GONE else View.VISIBLE
@@ -232,19 +235,54 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         handle(t)
     }
 
+    private fun orbColors(s: String): IntArray = when (s) {
+        "speaking" -> intArrayOf(0xFFFF8C52.toInt(), 0xF5FF7A38.toInt(), 0x8CFF7A38.toInt(), 0x26FF7A38, 0x00FF7A38)
+        "thinking" -> intArrayOf(0xFFFFC168.toInt(), 0xE6F5A623.toInt(), 0x66F5A623, 0x1AF5A623, 0x00F5A623)
+        else -> intArrayOf(0xFFFF9A62.toInt(), 0xF2FF8A4C.toInt(), 0x80FF8A4C.toInt(), 0x1FFF8A4C, 0x00FF8A4C)
+    }
+
+    private fun applyOrbScale() {
+        val boost = when (orbMode) {
+            "speaking" -> orbEnergy * 0.24f
+            "listening", "hearing" -> orbEnergy * 0.20f
+            else -> 0f
+        }
+        val scale = (orbBaseScale + boost).coerceIn(0.75f, 1.32f)
+        orb.scaleX = scale
+        orb.scaleY = scale
+        if (orbMode == "speaking" || orbMode == "listening" || orbMode == "hearing") {
+            orb.alpha = (0.86f + orbEnergy * 0.14f).coerceAtMost(1f)
+        }
+    }
+
+    private fun updateOrbEnergy(level: Float) {
+        if (ended) return
+        val clamped = level.coerceIn(0f, 1f)
+        orbEnergy = orbEnergy * 0.62f + clamped * 0.38f
+        if (orbEnergy < 0.01f) orbEnergy = 0f
+        applyOrbScale()
+    }
+
+    override fun onAudioLevel(level: Float) {
+        if (orbMode == "listening" || orbMode == "hearing") updateOrbEnergy(level)
+    }
+
     private fun orbState(s: String) {
+        orbMode = s
+        if (s == "thinking" || s == "idle") orbEnergy = 0f
+        (orb.background as? GradientDrawable)?.colors = orbColors(s)
         orbAnim?.cancel()
         val (from, to, ms) = when (s) {
-            "listening" -> Triple(0.86f, 1.0f, 1400L)
-            "hearing" -> Triple(1.0f, 1.12f, 260L)
-            "speaking" -> Triple(0.95f, 1.18f, 420L)
-            "thinking" -> Triple(0.8f, 0.86f, 700L)
-            else -> Triple(0.8f, 0.8f, 1000L)
+            "listening" -> Triple(0.86f, 0.98f, 1500L)
+            "hearing" -> Triple(0.96f, 1.06f, 340L)
+            "speaking" -> Triple(0.94f, 1.06f, 520L)
+            "thinking" -> Triple(0.80f, 0.88f, 800L)
+            else -> Triple(0.80f, 0.80f, 1000L)
         }
-        orb.alpha = if (s == "thinking" || s == "idle") 0.55f else 0.92f
+        orb.alpha = if (s == "thinking" || s == "idle") 0.58f else 0.90f
         orbAnim = ValueAnimator.ofFloat(from, to).apply {
             duration = ms; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE
-            addUpdateListener { val v = it.animatedValue as Float; orb.scaleX = v; orb.scaleY = v }
+            addUpdateListener { orbBaseScale = it.animatedValue as Float; applyOrbScale() }
             start()
         }
     }
@@ -281,6 +319,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         speakingLang = l
         afterSpeak = then
         state("Speaking")
+        Haptics.confirm(orb)
         ears?.echoGuard = !headphones()
         CallAudio.route(getSystemService(AUDIO_SERVICE) as android.media.AudioManager)
         mouth.speak(text, l) { spoken() }
@@ -341,6 +380,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
 
     override fun onSpeechStart() {
         if (ended) return
+        Haptics.tick(orb)
         // On the loudspeaker the "speech" is very often the phone's own voice: cutting here silenced Swype
         // after half a second, again and again. There the voice is cut only when the live captions show
         // words that aren't the reply (heardPartial / heardFinal).
@@ -731,7 +771,19 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         val lang = out.lang
         var started = false
         Thread({
-            LocalModel.decideStream(mini(), bot(), history, text, lang, null, null,
+            var screenCtx: String? = null
+            var appCtx: String? = null
+            if (LocalModel.needsScreenContext(text)) {
+                val svc = ControllerService.instance
+                if (svc != null) {
+                    val compact = try { LocalModel.compactElements(svc.watch.elements()) } catch (_: Exception) { "" }
+                    if (compact.isNotBlank()) {
+                        screenCtx = compact
+                        appCtx = try { PhoneActions(svc).foregroundAppLabel() } catch (_: Exception) { null }
+                    }
+                }
+            }
+            LocalModel.decideStream(mini(), bot(), history, text, lang, screenCtx, appCtx,
                 onSpeech = { piece ->
                     main.post {
                         if (ended || turn != myTurn) return@post

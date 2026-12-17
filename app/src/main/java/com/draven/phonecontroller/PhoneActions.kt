@@ -240,10 +240,10 @@ class PhoneActions(private val svc: ControllerService) {
         val end = System.currentTimeMillis() + ms
         while (System.currentTimeMillis() < end) {
             if (foregroundApp() == pkg) {
-                Thread.sleep(400) // still there a moment later?
+                Thread.sleep(180) // still there a moment later?
                 if (foregroundApp() == pkg) return true
             }
-            Thread.sleep(120)
+            Thread.sleep(80)
         }
         return false
     }

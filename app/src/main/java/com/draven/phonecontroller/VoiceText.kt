@@ -93,6 +93,57 @@ object VoiceText {
     fun clean(text: String): String =
         text.replace(Regex("\\[[^\\]]*\\]|\\([^)]*\\)|♪"), " ").replace(Regex("\\s+"), " ").trim()
 
+    /**
+     * Pre-TTS phonetic normalizer (0.3.12): makes Piper pronounce mixed-language app/tech names and
+     * common symbols cleanly in English and Spanish while leaving on-screen captions untouched.
+     */
+    fun forSpeech(text: String, lang: String): String {
+        var s = text.trim()
+        if (s.isEmpty()) return s
+        val es = lang == "es"
+        // Symbols with numbers first ("€55", "55€", "85%", "22°C").
+        s = s.replace(Regex("€\\s*(\\d+(?:[.,]\\d+)?)"), "$1 euros")
+        s = s.replace(Regex("(\\d+(?:[.,]\\d+)?)\\s*€"), "$1 euros")
+        s = s.replace(Regex("(\\d+(?:[.,]\\d+)?)\\s*%"), if (es) "$1 por ciento" else "$1 percent")
+        s = s.replace(Regex("(\\d+(?:[.,]\\d+)?)\\s*°\\s*C\\b", RegexOption.IGNORE_CASE), if (es) "$1 grados" else "$1 degrees")
+        s = s.replace(Regex("\\s+&\\s+"), if (es) " y " else " and ")
+        // Mixed-language app & tech names.
+        val rules = if (es) ES_SPEECH_RULES else EN_SPEECH_RULES
+        for ((pat, rep) in rules) s = s.replace(pat, rep)
+        return s.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private val EN_SPEECH_RULES = listOf(
+        Regex("\\bSwype\\b", RegexOption.IGNORE_CASE) to "Swipe",
+        Regex("\\bWhatsApp\\b", RegexOption.IGNORE_CASE) to "Whats App",
+        Regex("\\bWi-?Fi\\b", RegexOption.IGNORE_CASE) to "Wi Fi",
+        Regex("\\bChatGPT\\b", RegexOption.IGNORE_CASE) to "Chat G P T",
+        Regex("\\bGmail\\b", RegexOption.IGNORE_CASE) to "G mail",
+        Regex("\\bTikTok\\b", RegexOption.IGNORE_CASE) to "Tik Tok",
+        Regex("\\beToro\\b", RegexOption.IGNORE_CASE) to "e Toro",
+        Regex("\\bS23\\+", RegexOption.IGNORE_CASE) to "S 23 Plus",
+        Regex("\\bAI\\b") to "A I",
+        Regex("\\bOK\\b") to "okay",
+    )
+
+    private val ES_SPEECH_RULES = listOf(
+        Regex("\\bSwype\\b", RegexOption.IGNORE_CASE) to "Suaip",
+        Regex("\\bWhatsApp\\b", RegexOption.IGNORE_CASE) to "Guasap",
+        Regex("\\bYouTube\\b", RegexOption.IGNORE_CASE) to "Yutub",
+        Regex("\\bWi-?Fi\\b", RegexOption.IGNORE_CASE) to "Guifi",
+        Regex("\\bBluetooth\\b", RegexOption.IGNORE_CASE) to "Blutuz",
+        Regex("\\bChatGPT\\b", RegexOption.IGNORE_CASE) to "Chat ge pe te",
+        Regex("\\biPhone\\b", RegexOption.IGNORE_CASE) to "Aifon",
+        Regex("\\bGmail\\b", RegexOption.IGNORE_CASE) to "Yimeil",
+        Regex("\\bGoogle\\b", RegexOption.IGNORE_CASE) to "Gugel",
+        Regex("\\bSpotify\\b", RegexOption.IGNORE_CASE) to "Espótifai",
+        Regex("\\bTikTok\\b", RegexOption.IGNORE_CASE) to "Tic Toc",
+        Regex("\\beToro\\b", RegexOption.IGNORE_CASE) to "e Toro",
+        Regex("\\bS23\\+", RegexOption.IGNORE_CASE) to "S 23 Plus",
+        Regex("\\bAI\\b") to "I A",
+        Regex("\\bOK\\b") to "okey",
+    )
+
     /** 16-bit PCM to floats in [-1, 1]. */
     fun toFloat(pcm: ShortArray, n: Int = pcm.size): FloatArray = FloatArray(n) { pcm[it] / 32768f }
 }

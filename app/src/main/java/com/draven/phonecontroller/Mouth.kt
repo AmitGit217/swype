@@ -52,6 +52,8 @@ class Mouth(private val ctx: Context) {
     /** Last problem with the voice ("" when fine). */
     @Volatile var status = ""
         private set
+    /** Live [0, 1] playback energy for animating the call orb (called on main thread). */
+    @Volatile var onAudioLevel: ((Float) -> Unit)? = null
 
     private var fallback: TextToSpeech? = null
     @Volatile private var fallbackState = 0 // 0 starting, 1 ready, -1 unavailable
@@ -102,6 +104,7 @@ class Mouth(private val ctx: Context) {
         sentences.clear(); audio.clear()
         synchronized(unsaid) { unsaid.clear() }
         synchronized(fallbackWaiting) { fallbackWaiting.clear() }
+        main.post { onAudioLevel?.invoke(0f) }
         track?.let { try { it.pause(); it.flush() } catch (_: Throwable) { } }
         try { fallback?.stop() } catch (_: Throwable) { }
     }
@@ -127,7 +130,8 @@ class Mouth(private val ctx: Context) {
             val tts = VoiceModels.voice(ctx, l)
             if (tts == null) { problem("neural voice not loaded: " + VoiceModels.error); toFallback(g, s, l); continue }
             try {
-                val out = tts.generate(s, VoiceModels.speaker(l), VoicePolicy.ttsSpeed(l))
+                val spokenText = VoiceText.forSpeech(s, l)
+                val out = tts.generate(spokenText, VoiceModels.speaker(l), VoicePolicy.ttsSpeed(l))
                 if (g != gen) continue
                 if (VoicePolicy.isSilent(out.samples)) { problem("neural voice gave silence for: " + s.take(30)); toFallback(g, s, l); continue }
                 val rate = if (out.sampleRate > 0) out.sampleRate else tts.sampleRate()
@@ -196,6 +200,12 @@ class Mouth(private val ctx: Context) {
                 val slice = rate / 20
                 while (off < pcm.size && g == gen && alive) {
                     val n = minOf(slice, pcm.size - off)
+                    val cb = onAudioLevel
+                    if (cb != null && g == gen) {
+                        val endIdx = minOf(off + n, samples.size)
+                        val lvl = if (off < endIdx) VoicePolicy.rmsLevel(samples.copyOfRange(off, endIdx)) else 0f
+                        main.post { if (g == gen) cb.invoke(lvl) }
+                    }
                     val w = t.write(pcm, off, n, AudioTrack.WRITE_BLOCKING)
                     if (w < 0) throw IllegalStateException("audio write error $w")
                     if (w == 0) break
@@ -232,6 +242,7 @@ class Mouth(private val ctx: Context) {
         main.post {
             if (g != gen) return@post
             speaking = false
+            onAudioLevel?.invoke(0f)
             val f = onDone
             onDone = null
             f?.invoke()

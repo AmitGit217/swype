@@ -141,6 +141,31 @@ object VoicePolicy {
     fun effectiveEchoGuard(echoGuard: Boolean, echoGuardClearedAtMs: Long, nowMs: Long): Boolean =
         echoGuard || (echoGuardClearedAtMs > 0L && nowMs >= echoGuardClearedAtMs && nowMs - echoGuardClearedAtMs < ECHO_TAIL_MS)
 
+    /**
+     * Partial transcription cadence (0.3.12): while the phone is talking on loudspeaker (echoGuard),
+     * decode partials every 500 ms (starting right at 14 windows / 448 ms) so clear non-echo barge-in
+     * speech cuts the voice almost twice as fast without relaxing echo protection.
+     */
+    fun partialIntervalMs(echoGuard: Boolean): Long = if (echoGuard) 500L else 900L
+    fun minPartialWindows(echoGuard: Boolean): Int = if (echoGuard) 14 else 20
+
+    /**
+     * Normalized [0, 1] live audio energy (RMS with gentle curve) for driving the call screen orb.
+     * Silence returns 0f; normal speech sits around 0.25f..0.90f.
+     */
+    fun rmsLevel(samples: FloatArray, count: Int = samples.size): Float {
+        val n = minOf(count, samples.size)
+        if (n <= 0) return 0f
+        var sum = 0.0
+        for (i in 0 until n) {
+            val v = samples[i].toDouble()
+            sum += v * v
+        }
+        val rms = kotlin.math.sqrt(sum / n).toFloat()
+        if (rms < 0.008f) return 0f
+        return kotlin.math.sqrt((rms * 4.5f).coerceIn(0f, 1f))
+    }
+
     /** Speech windows (32 ms) before it counts as the user: ~130 ms normally, ~450 ms while the phone talks. */
     fun announceWindows(echoGuard: Boolean): Int = if (echoGuard) 14 else 4
 

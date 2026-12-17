@@ -64,4 +64,14 @@ class VoiceTextTest {
         val f = VoiceText.toFloat(shortArrayOf(0, 16384, -32768), 3)
         assertEquals(0f, f[0], 0f); assertEquals(0.5f, f[1], 1e-6f); assertEquals(-1f, f[2], 0f)
     }
+
+    @Test fun preTtsNormalizesMixedLanguageNamesAndSymbols() {
+        assertEquals("Opening Whats App on Swipe", VoiceText.forSpeech("Opening WhatsApp on Swype", "en"))
+        assertEquals("Abriendo Guasap en Suaip", VoiceText.forSpeech("Abriendo WhatsApp en Swype", "es"))
+        assertEquals("Poniendo Yutub con Guifi y Blutuz", VoiceText.forSpeech("Poniendo YouTube con Wi-Fi y Bluetooth", "es"))
+        assertEquals("Chat G P T on S 23 Plus", VoiceText.forSpeech("ChatGPT on S23+", "en"))
+        assertEquals("55 euros and 85 percent at 22 degrees", VoiceText.forSpeech("€55 & 85% at 22°C", "en"))
+        assertEquals("55 euros y 85 por ciento a 22 grados", VoiceText.forSpeech("55€ & 85% a 22°C", "es"))
+        assertEquals("Hello friend, how are you?", VoiceText.forSpeech("Hello friend, how are you?", "en"))
+    }
 }

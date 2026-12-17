@@ -48,4 +48,38 @@ class LocalModelTest {
         assertTrue(p.contains("turn 3 -> reply 3"))      // last 8 kept (was 4)
         assertFalse(p.contains("turn 2 -> reply 2"))
     }
+
+    @Test fun detectsScreenReferencesInEnglishAndSpanish() {
+        assertTrue(LocalModel.needsScreenContext("tap the second one"))
+        assertTrue(LocalModel.needsScreenContext("hit send"))
+        assertTrue(LocalModel.needsScreenContext("open that message"))
+        assertTrue(LocalModel.needsScreenContext("toca el primero"))
+        assertTrue(LocalModel.needsScreenContext("pulsa enviar"))
+        assertFalse(LocalModel.needsScreenContext("tell me a joke"))
+        assertFalse(LocalModel.needsScreenContext("qué tal estás"))
+    }
+
+    @Test fun formatsCompactNumberedScreenElementsWithinBudget() {
+        val items = listOf("button" to "Send", "field" to "Message", "clickable" to "", "clickable" to "Alex")
+        val out = LocalModel.compactItems(items, max = 10, maxChars = 200)
+        assertEquals("[1] button \"Send\" | [2] field \"Message\" | [3] clickable \"Alex\"", out)
+        val capped = LocalModel.compactItems((1..40).map { "button" to "Option number $it" }, max = 25, maxChars = 120)
+        assertTrue(capped.length <= 120)
+    }
+
+    @Test fun screenAwareSystemPromptInstructsExactTapLabel() {
+        val p = LocalModel.systemPrompt("Mini Draven", "Draven", "en", "[1] button \"Send\"", "WhatsApp", emptyList(), actions = true)
+        assertTrue(p.contains("WhatsApp"))
+        assertTrue(p.contains("[1] button \"Send\""))
+        assertTrue(p.contains("TAP <label>"))
+    }
+
+    @Test fun replanPromptIncludesFailureContextAndVisibleElements() {
+        val p = LocalModel.replanPrompt("tap Send", "Can't see \"Send\" on the screen", "[1] button \"Enviar\"", "WhatsApp")
+        assertTrue(p.contains("Failed action: tap Send"))
+        assertTrue(p.contains("Current app: WhatsApp"))
+        assertTrue(p.contains("[1] button \"Enviar\""))
+        assertTrue(p.contains("TAP <exact visible label>"))
+        assertTrue(p.contains("NONE"))
+    }
 }

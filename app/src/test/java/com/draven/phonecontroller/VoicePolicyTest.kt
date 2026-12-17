@@ -210,7 +210,27 @@ class VoicePolicyTest {
         assertTrue(gradle.contains("\"en\" to \"en_US-libritts_r-medium\""))
         assertTrue(gradle.contains("\"es\" to \"es_ES-sharvard-medium\""))
         assertFalse(gradle.contains("en_US-amy-medium\")"))
-        assertTrue(gradle.contains("versionCode = 14"))
-        assertTrue(gradle.contains("versionName = \"0.3.11\""))
+        assertTrue(gradle.contains("versionCode = 15"))
+        assertTrue(gradle.contains("versionName = \"0.3.12\""))
+    }
+
+    @Test fun loudspeakerBargeInChecksPartialsFasterWithoutWeakeningEchoGuard() {
+        assertEquals(500L, VoicePolicy.partialIntervalMs(true))
+        assertEquals(900L, VoicePolicy.partialIntervalMs(false))
+        assertEquals(14, VoicePolicy.minPartialWindows(true))
+        assertEquals(20, VoicePolicy.minPartialWindows(false))
+        // Echo guard window and tail remain protected.
+        assertEquals(14, VoicePolicy.announceWindows(true))
+        assertEquals(250L, VoicePolicy.ECHO_TAIL_MS)
+    }
+
+    @Test fun rmsLevelMapsSilenceToZeroAndSpeechMonotonically() {
+        assertEquals(0f, VoicePolicy.rmsLevel(FloatArray(0)), 0f)
+        assertEquals(0f, VoicePolicy.rmsLevel(FloatArray(512)), 0f)
+        val quiet = FloatArray(512) { 0.04f }
+        val loud = FloatArray(512) { 0.20f }
+        val q = VoicePolicy.rmsLevel(quiet)
+        val l = VoicePolicy.rmsLevel(loud)
+        assertTrue(q > 0f && q < l && l <= 1f)
     }
 }

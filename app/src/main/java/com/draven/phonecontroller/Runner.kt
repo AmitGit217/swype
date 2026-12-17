@@ -142,7 +142,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             val seq = svc.watch.seq
             act.find(label, svc.watch.elements(), editableOnly)?.let { return it }
             if (System.currentTimeMillis() >= end) return null
-            svc.watch.awaitSettle(seq, 400) { stopped || redirected }
+            svc.watch.awaitSettle(seq, 250) { stopped || redirected }
         }
     }
 
@@ -182,7 +182,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             val seq = svc.watch.seq
             box = act.findSearchBox(svc.watch.elements())
             if (box != null || System.currentTimeMillis() >= end) break
-            svc.watch.awaitSettle(seq, 400) { stopped || redirected }
+            svc.watch.awaitSettle(seq, 250) { stopped || redirected }
         }
         if (box == null) return "Can't find a Search button in " + s.app
         if (!box.editable) {
@@ -197,14 +197,19 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         return null
     }
 
-    /** One action: newest screen, send, wait for the screen to react, check it, retry only when safe. */
-    private fun execLocal(s: Step): String? {
+    /** One action: newest screen, send, wait for the screen to react, check it, retry or replan once when safe. */
+    private fun execLocal(s: Step, allowReplan: Boolean = true): String? {
         var attempt = 0
         while (true) {
             checkpoint()
             val out = sendOnce(s)
             when (out) {
-                is Sent.Error -> return out.msg
+                is Sent.Error -> {
+                    if (allowReplan && s is Step.Tap) {
+                        replanLocal(s, out.msg)?.let { return it }
+                    }
+                    return out.msg
+                }
                 Sent.Cancelled -> return CANCELLED
                 Sent.Verified -> return null
                 is Sent.NotShown -> {
@@ -212,6 +217,9 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                         attempt++
                         StepLog.add("  ↻ no change on screen, trying once more")
                         continue
+                    }
+                    if (allowReplan && s is Step.Tap && !out.risky) {
+                        replanLocal(s, "tap sent but screen did not change")?.let { return it }
                     }
                     if (s is Step.Type) return "Typed, but the field doesn't show the text"
                     if (s is Step.Open) return "\"" + s.app + "\" didn't come to the front"
@@ -221,6 +229,23 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                 }
             }
         }
+    }
+
+    /**
+     * 0.3.12: When a local tap isn't found or doesn't move the screen, glance at the fresh numbered
+     * elements and ask the on-device model for one recovery step (runs through the same safety gates).
+     */
+    private fun replanLocal(failed: Step, reason: String): String? {
+        if (!LocalModel.isReady()) return null
+        val compact = LocalModel.compactElements(svc.watch.elements())
+        if (compact.isBlank()) return null
+        val recovery = LocalModel.replan(failed.describe(), reason, compact, act.foregroundAppLabel()) ?: return null
+        val next = recovery.steps.firstOrNull() ?: return null
+        if (next == failed) return null
+        if (next !is Step.Tap && next !is Step.Scroll && next !is Step.Back) return null
+        StepLog.add("  ↻ replanning → " + next.describe())
+        svc.overlay.act(LiveLoop.icon(next), LiveLoop.short(next))
+        return execLocal(next, allowReplan = false)
     }
 
     private sealed class Sent {

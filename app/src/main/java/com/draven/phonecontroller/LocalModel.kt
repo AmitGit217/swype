@@ -244,13 +244,115 @@ object LocalModel {
         if (screen != null) {
             sb.append("The phone just read the screen")
             if (!appLabel.isNullOrBlank()) sb.append(" (app: ").append(appLabel).append(")")
-            sb.append(". Text on the screen: \"").append(screen.take(900)).append("\"\n")
+            sb.append(". Visible on screen: \"").append(screen.take(900)).append("\"\n")
+            if (actions) sb.append("If the user refers to something on screen (e.g. \"tap the second one\", \"hit send\", \"open that\"), pick the exact visible label from above and reply with TAP <label>.\n")
         }
         if (history.isNotEmpty()) {
             sb.append("The conversation so far (oldest first; use it for follow-ups like \"why?\" or \"now scroll down\"):\n")
             history.takeLast(MiniTalk.MAX_TURNS).forEach { sb.append(it.take(200)).append('\n') }
         }
         return sb.toString()
+    }
+
+    /**
+     * Fast heuristic (0.3.12): true when the user is referring to something currently visible on screen
+     * ("tap the second one", "hit send", "open that message", "toca el primero") so we pass compact
+     * numbered screen elements to Qwen immediately instead of guessing blind.
+     */
+    fun needsScreenContext(text: String): Boolean {
+        val t = MiniMatch.norm(text)
+        if (t.isEmpty()) return false
+        val words = t.split(' ').filter { it.isNotEmpty() }.toSet()
+        if (words.any { it in SCREEN_REF_WORDS }) return true
+        return SCREEN_REF_PHRASES.any { t.contains(it) }
+    }
+
+    private val SCREEN_REF_WORDS = setOf(
+        // English
+        "this", "that", "here", "first", "second", "third", "top", "bottom",
+        "button", "option", "tap", "click", "press", "select", "choose", "hit",
+        "send", "reply", "confirm", "accept", "allow", "dismiss", "skip", "close",
+        "cancel", "next", "play", "like", "subscribe", "follow", "result", "item",
+        // Spanish
+        "esto", "eso", "aqui", "primero", "primera", "segundo", "segunda", "tercero", "tercera",
+        "boton", "opcion", "toca", "pulsa", "dale", "elige", "selecciona",
+        "enviar", "responder", "confirmar", "aceptar", "permitir", "cerrar",
+        "cancelar", "siguiente", "reproducir", "resultado"
+    )
+
+    private val SCREEN_REF_PHRASES = listOf(
+        "the one", "that one", "this one", "on screen", "on my screen",
+        "en pantalla", "ese boton", "esa opcion", "el de arriba", "el de abajo"
+    )
+
+    /** Pure-Kotlin formatter for compact numbered screen elements (kept under ~700 chars for fast Qwen inference). */
+    fun compactItems(items: List<Pair<String, String>>, max: Int = 25, maxChars: Int = 700): String {
+        val sb = StringBuilder()
+        var n = 0
+        for ((kind, rawLabel) in items) {
+            if (n >= max) break
+            val label = rawLabel.replace(Regex("\\s+"), " ").trim().take(40)
+            if (label.isEmpty()) continue
+            val entry = "[${n + 1}] $kind \"$label\""
+            if (sb.isNotEmpty() && sb.length + entry.length + 3 > maxChars) break
+            if (sb.isNotEmpty()) sb.append(" | ")
+            sb.append(entry)
+            n++
+        }
+        return sb.toString()
+    }
+
+    /** Formats live accessibility elements compactly, prioritizing interactive items (clickable/editable). */
+    fun compactElements(els: List<UiElement>, max: Int = 25): String {
+        val prioritized = els.filter { it.clickable || it.editable } + els.filter { !it.clickable && !it.editable }
+        val seen = HashSet<String>()
+        val items = ArrayList<Pair<String, String>>()
+        for (e in prioritized) {
+            val lbl = if (e.password) "(password field)" else e.label().trim()
+            if (lbl.isEmpty() || !seen.add(lbl.lowercase())) continue
+            items.add(e.kind() to lbl)
+            if (items.size >= max) break
+        }
+        return compactItems(items, max)
+    }
+
+    /** System prompt for 1-shot local recovery when a tap wasn't found or didn't change the screen (0.3.12). */
+    fun replanPrompt(failedAction: String, reason: String, screenElements: String, appLabel: String?): String {
+        val sb = StringBuilder()
+        sb.append("A phone action failed and you get ONE chance to pick the right visible button or recovery step.\n")
+        sb.append("Failed action: ").append(failedAction).append("\n")
+        sb.append("Reason: ").append(reason).append("\n")
+        if (!appLabel.isNullOrBlank()) sb.append("Current app: ").append(appLabel).append("\n")
+        sb.append("Visible elements on screen now: ").append(screenElements.take(800)).append("\n")
+        sb.append("Reply with EXACTLY ONE action line and nothing else:\n")
+        sb.append("TAP <exact visible label>\nSCROLL DOWN\nSCROLL UP\nBACK\nNONE\n")
+        sb.append("Pick the closest matching visible label for what the user wanted, or NONE if nothing fits.")
+        return sb.toString()
+    }
+
+    /**
+     * Asks Qwen3-1.7B for one recovery step using the fresh live screen elements when a local tap fails.
+     * Returns a Decision.Act with a single recovery step, or null if the model isn't ready or says NONE.
+     */
+    fun replan(failedAction: String, reason: String, screenElements: String, appLabel: String?): ModelActions.Decision.Act? {
+        val e = engine ?: return null
+        if (!e.isInitialized() || screenElements.isBlank()) return null
+        return try {
+            val sys = replanPrompt(failedAction, reason, screenElements, appLabel)
+            val conv = e.createConversation(ConversationConfig(
+                systemInstruction = Contents.of(sys),
+                thinkingConfig = ThinkingConfig(enableThinking = false),
+                maxOutputToken = 48,
+            ))
+            val rawOut = try {
+                val msg = conv.sendMessage("Pick the single best recovery action.")
+                msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.trim()
+            } finally { try { conv.close() } catch (_: Exception) { } }
+            val cleaned = clean(rawOut)
+            if (cleaned.isBlank() || cleaned.uppercase().startsWith("NONE")) return null
+            val dec = ModelActions.parse(cleaned)
+            dec as? ModelActions.Decision.Act
+        } catch (_: Throwable) { null }
     }
 
     /** How the mini sounds (0.3.11): a warm, quick, human friend, never a corporate bot. */

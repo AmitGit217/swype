@@ -32,6 +32,8 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         fun onPartial(text: String) {}
         fun onFinal(text: String, lang: String)
         fun onEarsError(message: String) {}
+        /** Live [0, 1] mic energy (~15 Hz) for animating the call orb. */
+        fun onAudioLevel(level: Float) {}
     }
 
     @Volatile private var _echoGuard = false
@@ -149,6 +151,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         var speechWindows = 0
         var announced = false
         var lastPartialAt = 0L
+        var levelTick = 0
         try {
             rec.startRecording()
             while (running.get()) {
@@ -181,6 +184,11 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                 }
                 if (muted) { vad.reset(); turn.clear(); inSpeech = false; announced = false; speechWindows = 0; continue }
                 val f = VoiceText.toFloat(pcm, n)
+                if (++levelTick >= 2) {
+                    levelTick = 0
+                    val lvl = VoicePolicy.rmsLevel(f)
+                    main.post { if (running.get()) listener.onAudioLevel(lvl) }
+                }
                 vad.acceptWaveform(f)
                 val speaking = vad.isSpeechDetected()
                 if (speaking) {
@@ -192,7 +200,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                     val need = VoicePolicy.announceWindows(guard)
                     if (!announced && speechWindows >= need) { announced = true; main.post { listener.onSpeechStart() } }
                     val now = System.currentTimeMillis()
-                    if (partials && announced && now - lastPartialAt > 900 && turn.size in 20..300 && partialBusy.compareAndSet(false, true)) {
+                    if (partials && announced && now - lastPartialAt > VoicePolicy.partialIntervalMs(guard) && turn.size in VoicePolicy.minPartialWindows(guard)..300 && partialBusy.compareAndSet(false, true)) {
                         lastPartialAt = now
                         val audio = VoicePolicy.normalizeForAsr(join(turn))
                         decoder.execute {

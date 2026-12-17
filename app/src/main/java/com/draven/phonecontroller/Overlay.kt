@@ -173,7 +173,7 @@ class Overlay(private val svc: AccessibilityService) {
     fun target(r: Rect, seq: Long) { main.post { ensureInk(); ink?.setTarget(Rect(r), seq) } }
     fun clearTarget() { main.post { ink?.setTarget(null, 0) } }
     /** Called only after a tap was really sent. */
-    fun ripple(x: Float, y: Float) { main.post { ensureInk(); ink?.addRipple(x, y) } }
+    fun ripple(x: Float, y: Float) { main.post { ensureInk(); Haptics.tap(ink); ink?.addRipple(x, y) } }
     /** A fingertip trail along a swipe (the same curve the gesture follows). */
     fun swipe(sw: HumanTouch.Swipe) { main.post { ensureInk(); ink?.addTrail(sw) } }
 
