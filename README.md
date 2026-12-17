@@ -8,29 +8,28 @@
 
 Swype lets the AI you already talk to see and use your Android phone, the way Freefall and Skydive do on a computer. Your bot watches the screen as it changes, taps, types, scrolls and opens apps, and asks you before anything you can't undo.
 
-Version `0.3.0` is the **live session** release:
+**Connecting an agent? Send it [CONNECT.md](CONNECT.md).** It explains the setup, so you don't have to.
 
-- **It watches continuously.** While your bot is connected, the phone pushes every screen change by itself, including text as you type it, before you send it. It also pushes task results and Confirm / Cancel questions. Nothing is polled.
-- **It acts directly.** Tap, type, scroll, back, home, open an app, press Enter. Each action runs at once, and the reply carries the new screen, so there's no separate "look" step. Over the free relay, one action round trip took about 0.2 s in tests (0.2.0 took about 2–3 s).
-- **MCP is the link.** `tools/swype.py mcp` is an MCP server that holds the live session open. Your bot gets `swype_watch`, `swype_screen`, `swype_act`, `swype_wait_event` and more.
-- **Pairing takes one tap.** Your bot sends you a one-time link. Tap it on the phone and you're connected. The pair code never shows up in the chat.
-- **Wake word (optional).** Say your bot's name, for example "Draven", and Swype opens your bot's chat. It runs on the phone with a free offline model, and it's off until you turn it on.
-- **A calmer look.** New design and the new Swype mark.
+Version `0.3.2`:
 
-<p align="center"><img src="screens/compare-0.2.0-vs-0.3.0.png" alt="0.2.0 vs 0.3.0" width="100%"></p>
+- **A small version of your bot lives on the phone.** It's named after whichever bot the phone is connected to ("Mini Draven" on a phone paired with Draven), and the name changes when the bot changes. Your bot can hand it work (now, later, or repeating) and teach it skills. It keeps doing those phone tasks offline. Anything it can't do alone, it keeps for the full bot.
+- **Live view.** While your bot is connected, the phone pushes every screen change by itself, including text as you type it. On the computer, a small local server streams that screen to a page and an event feed.
+- **MCP is the link.** `tools/swype.py mcp` holds the live session open and includes the mini agent and the live stream as tools.
+- **Connection is one Android switch.** Install, allow accessibility, done. A phone that's already paired connects by itself. A brand-new phone shows one row, *Send to your agent*, and the agent finishes pairing. Nobody copies a code.
+- **"Hey Draven".** With listening on, saying your bot's name opens its chat app and taps its *start voice chat* button, if one is on screen. Recognition stays on the phone, and the notification is a bare icon.
+- **Calmer, lighter look**, with the same Swype mark.
 
-The screens above are rendered from the real layouts (Paparazzi). The debug APK builds and all tests pass, but **0.3.0 has not been tried on a physical phone yet.**
+<p align="center"><img src="screens/after-0.3.2-first-launch.png" alt="First launch" width="32%"> <img src="screens/after-0.3.2-main.png" alt="Connected" width="32%"></p>
+
+The screens above are rendered from the real layouts (Paparazzi). The APK builds and all tests pass, but **0.3.2 has not been tried on a physical phone yet.**
 
 ## Install and connect
 
-1. On the phone, open the [latest release](../../releases/latest) and tap `Swype-0.3.0.apk`, then **Install**. Android 8 or later. It installs over 0.2.0 and keeps your settings.
-2. Open Swype. Android requires one permission you have to grant yourself: **Accessibility → Swype Controller → On → Allow**. Swype comes back by itself. On Android 13+, if the switch is greyed out, the app links you to *Allow restricted settings*.
-3. Ask your bot to connect Swype. It sends you a link like `swype://pair?t=…&b=Draven`. Tap it. Swype pairs, turns remote control on, and remembers the bot's name.
-4. Android shows one more dialog by itself, *Stay reachable* (battery optimization). Tap **Allow**, or skip it.
+1. On the phone, download the APK and tap **Install** (Android 8 or later). It installs over older versions and keeps your settings.
+2. Open Swype. Android makes you grant one permission yourself: **Accessibility → Swype Controller → On → Allow**. On Android 13+, if the switch is greyed out, open *App info → ⋮ → Allow restricted settings* first. The app links you there.
+3. That's it. A phone that was paired before connects by itself. On a new phone, tap **Send to your agent** and choose your agent's chat. The agent runs one command and the phone connects. The note carries a one-time link and no pair code.
 
-After that there's nothing to set up. The main screen just shows that it's connected.
-
-**What Android still makes you tap:** the accessibility switch (step 2), the battery dialog (optional), and, only if you turn on the wake word, the microphone and notification permission dialogs. Swype can't grant these for you, and it doesn't try to.
+**What Android still makes you tap:** the accessibility switch. Only if you turn on listening: the microphone and notification permission dialogs. Swype can't grant these for you, and it doesn't try to.
 
 ## For the bot: MCP
 
@@ -42,7 +41,13 @@ Register it with your agent as a stdio MCP server, for example `claude mcp add s
 
 | Tool | What it does |
 |---|---|
-| `swype_pair_link` | Makes a one-time link to send to the user. Pairing finishes in the background. |
+| `swype_pair_join` | Pairs a **new** phone from the note it forwarded (`…&from=phone`). Not needed once the phone is paired. |
+| `swype_pair_link` | The other way around: a one-time link for the user to tap. Pairing finishes in the background. |
+| `swype_stream` | **Mini server for live streaming.** Starts a local page and a server-sent-event feed of the phone's screen as it changes (127.0.0.1 only, with a random key). |
+| `swype_mini` | The small on-phone version of the bot: its name, skills, jobs, and the tasks it kept for the bot. |
+| `swype_mini_handoff` | Gives it a job: `task`, optionally `in_seconds`, `at` or `repeat_minutes` (15 or more). It accepts only what it can run offline. |
+| `swype_mini_teach` / `swype_mini_forget` | Adds or removes a skill: a name, phrases, and plain steps it runs offline. |
+| `swype_mini_cancel` / `swype_mini_claim` | Cancels a job, or takes the tasks it kept for the bot. |
 | `swype_watch` | Starts (or renews) the live session and returns the current screen. |
 | `swype_screen` | The screen as last pushed by the phone. Instant while watching. |
 | `swype_act` | One action or `{actions:[…]}`: `tap {index\|label\|x,y}`, `long_press`, `type {text, index\|label, submit}`, `scroll {direction}`, `back`, `home`, `open {app}`, `enter`, `wait {ms}`. Returns the new screen. |
@@ -50,14 +55,14 @@ Register it with your agent as a stdio MCP server, for example `claude mcp add s
 | `swype_set_wake_name` | Changes the name the phone listens for. It never turns the microphone on. |
 | `swype_run_task`, `swype_task_status`, `swype_stop_task`, `swype_observe`, `swype_ping`, `swype_unwatch` | As before. |
 
-The CLI uses the same session: `swype.py session` keeps one open, and `swype.py act open WhatsApp`, `act tap 3`, `act type "hola" --into 7`, `screen` and `events --wait 10` go through it.
+The CLI uses the same session: `swype.py session` keeps one open (and prints its live-stream URL), and `swype.py act open WhatsApp`, `act tap 3`, `act type "hola" --into 7`, `screen` and `events --wait 10` go through it.
 
 ### How it connects
 
 - **Relay (always).** Both sides connect outward to a free ntfy relay (`https://ntfy.sh` by default). The phone needs no open port. One stream stays open, and posts reuse one kept-alive connection.
 - **Direct link (when possible).** If `cloudflared` is installed on the computer, the session opens a free Cloudflare quick tunnel and offers it to the phone. The phone dials out to it over WebSocket, which avoids per-message setup and the relay's daily limit. If the tunnel can't be reached, everything stays on the relay.
 - **Encryption.** Every message on either path is gzip + AES-256-GCM sealed with the pair-code key. Forged, tampered, replayed and stale commands are dropped.
-- **Pair link.** The link carries a one-time token. The phone and the bot do an ECDH (P-256) exchange over the relay, sealed with the token, and both derive the pair code from it. The link is useless after one use or after 10 minutes. The manual fallback is still under *Advanced*: *Share a code instead*, then `swype.py pair`.
+- **Pairing.** A one-time token goes in a link, either one the phone makes (*Send to your agent*) or one the bot makes. The two sides do an ECDH (P-256) exchange over the relay, sealed with the token, and both derive the pair code. The code itself is never sent or shown. The token is useless after one use.
 - **Lease.** Watching is a lease of up to 10 minutes that the bot renews. When it ends, the phone stops pushing. Turning remote control off ends everything at once.
 
 ### Limits of the free relay
@@ -66,12 +71,12 @@ ntfy.sh allows about 250 messages a day per IP address. Over the relay, the phon
 
 ## Wake word
 
-- It's off by default. Turn it on with the switch on the main screen. Android asks for microphone and notification permission.
+- It's off by default. Turn it on in *Advanced*. Android asks for microphone and notification permission. Tap the *Hey …* row on the main screen to stop it.
 - It listens for the **name of the bot this phone is paired with**. The bot sends its name when it connects, and can change it with `swype_set_wake_name`. You can override the name in *Advanced → Wake name*. If no bot has given a name and you haven't set one, it won't start.
 - Recognition runs on the phone with [Vosk](https://alphacephei.com/vosk/) (Apache 2.0) and its small offline English model, which is downloaded at build time and bundled in the APK. No audio leaves the phone, and nothing is paid.
 - When the name is in the model's dictionary ("draven" is), the recognizer listens only for the name. Other names fall back to an approximate sound-alike match, which is less reliable, and the app says "approximate".
-- While it listens, you see a persistent notification with **Stop**, plus Android's green mic dot.
-- When it hears the name, it opens your bot's chat app (the Grok Bot app by default) and tells a watching bot. It can open the app, but it can't jump into a specific chat or start a voice call inside it.
+- Android requires a notification while any app listens, and only the system's own assistant is exempt. Swype keeps it to a bare icon: no title, no text, no button, minimum importance, silent, hidden on the lock screen. Android or One UI may still print "Swype" in the header, or its own "running" line. Android's green mic dot also shows.
+- When it hears the name, it opens your bot's chat app (the Grok Bot app by default), then looks for that app's *start voice chat* button ("Iniciar un chat de voz") for up to 5 seconds and taps it. If the button isn't there, the app just stays open. The bot can turn the tap off (`swype_set_wake_name` with `call: false`), and so can you in *Advanced*.
 - Android doesn't let a microphone service start by itself after a reboot. Open Swype once after restarting the phone.
 
 ## Safety
@@ -112,8 +117,8 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 ## Limits
 
 - This is a debug build, signed with the Android debug key. The APK is about 60 MB because of the offline speech model.
-- 0.3.0 has not been installed on a real phone yet. The live session was tested against the real Kotlin networking code acting as a phone, through a local relay and through ntfy.sh. The screens were rendered, not photographed.
+- 0.3.2 has not been installed on a real phone yet. The live session was tested against the real Kotlin networking code acting as a phone, through a local relay and through ntfy.sh. The screens were rendered, not photographed.
 - The direct link needs `cloudflared` and a network that allows Cloudflare tunnels. Where that's blocked, the relay limits above apply.
 - Some phones (Samsung, Xiaomi) may still pause background apps. If your bot can't connect, open Swype once.
-- Demo mode only understands explicit commands. A chosen model uses that provider's API on your own key.
+- The mini agent understands skills it was taught and explicit commands (tap, type, scroll, back, home, open, wait, read screen). It doesn't yet run a language model on the phone. Its brain is a pluggable chain, so a free on-device model can be added later. A chosen cloud model uses that provider's API on your own key.
 - Inter font: SIL Open Font License 1.1. Vosk and its model: Apache 2.0.

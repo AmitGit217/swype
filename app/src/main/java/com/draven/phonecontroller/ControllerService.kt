@@ -32,6 +32,7 @@ class ControllerService : AccessibilityService() {
     private var remoteRelay: String? = null
     lateinit var live: LiveSession
         private set
+    val mini: MiniAgent by lazy { MiniAgent(this) }
     @Volatile var lastTask = ""
         private set
     @Volatile var lastResult = ""
@@ -45,6 +46,8 @@ class ControllerService : AccessibilityService() {
         overlay.onStop = { stopTask() }
         instance = this
         live = LiveSession(this) { remote }
+        mini.start()
+        hostPairing()
         StepLog.sink = { line -> live.log(line) }
         // Hear typing and scrolling too (live view), even if the installed XML config is the old one.
         try {
@@ -77,6 +80,7 @@ class ControllerService : AccessibilityService() {
         StepLog.sink = null
         stopTask()
         if (this::live.isInitialized) live.shutdown()
+        mini.shutdown()
         server?.shutdown(); server = null
         remote?.shutdown(); remote = null; setRemoteState("off")
         if (this::overlay.isInitialized) overlay.hide()
@@ -106,6 +110,7 @@ class ControllerService : AccessibilityService() {
         lastResult = r.result
         live.urgent("task", JSONObject().put("task", lastTask).put("task_number", taskCount).put("result", r.result))
         if (runner === r) runner = null
+        main.post { mini.onTaskDone(r.result) }
         overlay.status(r.result)
         main.postDelayed({ if (runner == null) overlay.hide() }, 3500)
     }
@@ -189,12 +194,19 @@ class ControllerService : AccessibilityService() {
             val n = WakeMatcher.cleanName(req.args.optString("name", ""))
             if (n.isBlank()) throw IllegalArgumentException("name is required")
             Prefs.setBotName(this, n)
+            if (req.args.has("call")) Prefs.setWakeCall(this, req.args.optBoolean("call", true))
             req.args.optString("chat_app", "").trim().takeIf { it.matches(Regex("[A-Za-z0-9_.]{3,100}")) }?.let { Prefs.setChatApp(this, it) }
             StepLog.add("🤝 Wake name set by the bot: \"" + n + "\"")
             if (Prefs.wakeNameOverride(this).isBlank()) WakeWordService.restartIfRunning(this)
             main.post { onRemoteState?.invoke() }
             wakeJson()
         }
+        "handoff" -> mini.handoff(req.args)
+        "teach" -> mini.teach(req.args)
+        "forget" -> mini.forget(req.args)
+        "mini" -> mini.status()
+        "cancel_job" -> mini.cancel(req.args)
+        "claim" -> mini.claim(req.args)
         "unwatch" -> { live.unwatch(); main.post { onRemoteState?.invoke() }; JSONObject().put("watching", false) }
         else -> throw IllegalArgumentException("unknown tool")
     }
@@ -207,8 +219,64 @@ class ControllerService : AccessibilityService() {
         return ok
     }
 
-    /** The wake word was heard: tell a watching Draven at once. */
+    /** The wake word was heard: tell Draven at once, open its chat app, and start a voice chat if that is on. */
     fun onWake() { if (this::live.isInitialized) live.urgent("wake", JSONObject().put("name", Prefs.wakeName(this))) }
+
+    /**
+     * Opens the bot's chat app (verified, with fallbacks) and, if wake-call is on, taps its "start voice chat"
+     * button (Grok Bot: "Iniciar un chat de voz"). Reports what really happened in the log and to the bot.
+     */
+    fun comeUpAndCall(pkg: String, call: Boolean) {
+        Thread({
+            val act = PhoneActions(this)
+            val (err, front) = act.openAppVerified(pkg)
+            if (err != null) { StepLog.add("✗ Wake: " + err); return@Thread }
+            if (!call) { StepLog.add("🎙 Opened " + front); return@Thread }
+            val end = System.currentTimeMillis() + 5000
+            while (System.currentTimeMillis() < end) {
+                if (act.foregroundApp() != pkg) { StepLog.add("🎙 " + pkg + " left the screen; no voice chat"); return@Thread }
+                val els = act.snapshot()
+                val i = CallButton.pick(els.map { it.label() }, els.map { it.clickable })
+                if (i >= 0) {
+                    val ok = act.click(els[i])
+                    StepLog.add(if (ok) "📞 Tapped \"" + els[i].label().take(40) + "\"" else "✗ Couldn't tap the voice chat button")
+                    if (this::live.isInitialized) live.urgent("wake", JSONObject().put("name", Prefs.wakeName(this)).put("voice_chat_tapped", ok))
+                    return@Thread
+                }
+                try { Thread.sleep(400) } catch (_: InterruptedException) { return@Thread }
+            }
+            StepLog.add("🎙 Opened the chat, but no voice chat button was on screen")
+        }, "swype-wake").start()
+    }
+
+    @Volatile private var hosting: Thread? = null
+
+    /**
+     * A phone no agent has paired yet may have shared a one-time link with its agent ("Send to your agent").
+     * Wait here, in the long-lived service, for the agent to join; then adopt the derived code and connect.
+     */
+    @Synchronized
+    fun hostPairing() {
+        val token = Prefs.hostToken(this)
+        if (token.isEmpty() || hosting?.isAlive == true) return
+        val relay = Prefs.relay(this)
+        val since = Prefs.hostSince(this)
+        hosting = Thread({
+            val r = try { PairBootstrap.host(relay, token, since, stop = { Prefs.hostToken(this) != token }) } catch (_: Exception) { null }
+            if (r == null || Prefs.hostToken(this) != token) return@Thread
+            Prefs.setToken(this, r.first)
+            if (r.second.isNotEmpty()) Prefs.setBotName(this, r.second)
+            Prefs.setHostToken(this, "")
+            Prefs.setRemoteOff(this, false)
+            Prefs.setRemote(this, true)
+            StepLog.add("🤝 Paired with " + Prefs.botLabel(this) + " · it joined from your link")
+            main.post { refreshRemote(); onRemoteState?.invoke() }
+        }, "swype-host-pair").also { it.isDaemon = true; it.start() }
+    }
+
+    /** Work the mini agent kept for the full bot: push it now (the bot also sees it in the mini tool). */
+    fun pushForBot(job: Job) { if (this::live.isInitialized) live.urgent("for_bot", job.toJson().put("mini", mini.name())) }
+    fun pushJobEvent(job: Job?) { if (job != null && this::live.isInitialized) live.urgent("job", job.toJson().put("mini", mini.name())) }
 
     /** The paired bot tells the phone its name (the default wake name). */
     private fun learnBotName(args: JSONObject) {
@@ -222,7 +290,7 @@ class ControllerService : AccessibilityService() {
 
     private fun wakeJson() = JSONObject().put("on", WakeWordService.running).put("state", WakeWordService.state)
         .put("name", Prefs.wakeName(this)).put("bot_name", Prefs.botName(this))
-        .put("user_override", Prefs.wakeNameOverride(this)).put("mode", WakeWordService.mode).put("chat_app", Prefs.chatApp(this))
+        .put("user_override", Prefs.wakeNameOverride(this)).put("mode", WakeWordService.mode).put("chat_app", Prefs.chatApp(this)).put("call", Prefs.wakeCall(this))
 
     private fun waitingForUser() = isBusy() && this::overlay.isInitialized && overlay.asking
 

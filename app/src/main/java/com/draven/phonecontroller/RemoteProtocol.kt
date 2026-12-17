@@ -8,12 +8,15 @@ import org.json.JSONObject
  * Tools: ping, observe, run_task, task_status, stop_task, act (direct tap/type/scroll/back/home/open),
  *        watch (start or renew the live session: the phone pushes screen changes), unwatch,
  *        set_wake_name (the bot's name, which the phone listens for if the user turned listening on).
+ *        Mini agent: handoff (give it a job: now, later, repeating), teach / forget (skills it runs offline),
+ *        mini (its status, jobs, and tasks it kept for the bot), cancel_job, claim (bot took the kept tasks).
  *        Any request may carry args.bot_name: the phone remembers it as the default wake name.
  * Request  {"id":"...","ts":<epoch ms>,"tool":"observe|run_task|task_status|stop_task|ping","args":{...}}
  * Response {"id":"...","ok":true,"result":{...}}  or  {"id":"...","ok":false,"error":"..."}
  */
 object RemoteProtocol {
-    val TOOLS = listOf("ping", "observe", "run_task", "task_status", "stop_task", "act", "watch", "unwatch", "set_wake_name")
+    val TOOLS = listOf("ping", "observe", "run_task", "task_status", "stop_task", "act", "watch", "unwatch", "set_wake_name",
+        "handoff", "teach", "forget", "mini", "cancel_job", "claim")
     /** Tools that may wait for the user's Confirm; they run off the listener thread. */
     val SLOW_TOOLS = setOf("act", "run_task")
     /** Returned by [parse] for messages that are not commands at all (e.g. our own events echoed back). */

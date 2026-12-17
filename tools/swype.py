@@ -17,7 +17,13 @@ AES-256-GCM sealed with a key derived from the pair code, so relays and tunnels 
   swype.py session [--no-tunnel]      keep a live session open for the CLI commands below
   swype.py screen | events [--wait N] | act tap 3 | act type "hola" [--into 7] | act open WhatsApp | ...
   swype.py ping | observe | status | stop | run "open WhatsApp" [--wait 60] | wake-name Draven
+  swype.py mini | handoff "open WhatsApp, tap Search" [--seconds 60] | teach NAME "steps" [--phrase ...]
+                                      the small on-phone version of the paired bot (named after it)
+  swype.py pair-join "swype://pair?...&from=phone"   pair a new phone from the note it forwarded
   swype.py sim-phone [--seconds 120]  fake phone for tests
+
+The session (and the MCP server's swype_stream tool) also runs a mini server for live streaming on
+127.0.0.1: a page and a server-sent-event feed of the phone's screen, pushed as it changes.
 
 Config: ~/.config/swype/pair.json  ({"code": "...", "relay": "https://ntfy.sh", "bot": "Draven"}),
 or SWYPE_PAIR_CODE / SWYPE_RELAY / SWYPE_BOT_NAME. Needs python3, 'cryptography', and for the direct
@@ -566,7 +572,9 @@ def sock_path():
 def serve_session(tunnel=True):
     live = Live(tunnel=tunnel).start()
     w = live.watch()
-    print(json.dumps({"session": "open", "watch_ok": w.get("ok"), **live.status()}), flush=True)
+    srv_stream = StreamServer(live, int(os.environ.get("SWYPE_STREAM_PORT", "0") or 0))
+    live.stream_url = srv_stream.url()
+    print(json.dumps({"session": "open", "watch_ok": w.get("ok"), "stream": srv_stream.url(), **live.status()}), flush=True)
     path = sock_path()
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     if os.path.exists(path):
@@ -617,7 +625,7 @@ def dispatch(live, m):
     if op == "events":
         return {"ok": True, "result": live.wait_events(m.get("after", 0), min(float(m.get("wait", 0)), 120), m.get("kinds"))}
     if op == "status":
-        return {"ok": True, "result": live.status()}
+        return {"ok": True, "result": dict(live.status(), stream=getattr(live, "stream_url", ""))}
     return {"ok": False, "error": "unknown op"}
 
 
@@ -791,6 +799,31 @@ def sim_phone(seconds):
                 res = {"busy": False, "task_number": state["n"], "task": state["task"], "result": state["result"], "waiting_for_user_confirm": False}
             elif tool == "stop_task":
                 res = {"stopped": True}
+            elif tool in ("mini", "handoff", "teach", "forget", "cancel_job", "claim"):
+                mini = state.setdefault("mini", {"skills": [], "jobs": []})
+                name = "Mini " + (state["wake"] or "your bot").title()
+                if tool == "teach":
+                    mini["skills"] = [x for x in mini["skills"] if x["name"] != args.get("name")] + [{"name": args.get("name"), "steps": args.get("steps"), "phrases": args.get("phrases") or []}]
+                    res = {"name": args.get("name"), "skills": len(mini["skills"])}
+                elif tool == "handoff":
+                    job = {"id": args.get("id") or "j%d" % (len(mini["jobs"]) + 1), "task": args.get("task"), "status": "queued", "mini": name}
+                    mini["jobs"].append(job)
+                    res = dict(job, plan="planner")
+
+                    def finish_job(job=job):
+                        job.update(status="done", result="✓ Done")
+                        state["watch_until"] = max(state["watch_until"], time.time() + 5)
+                        event("job", job)
+                    threading.Timer(0.3, finish_job).start()
+                elif tool == "forget":
+                    mini["skills"] = [x for x in mini["skills"] if x["name"] != args.get("name")]
+                    res = {"skills": len(mini["skills"])}
+                elif tool == "cancel_job":
+                    res = {"cancelled": False}
+                elif tool == "claim":
+                    res = {"claimed": 0}
+                else:
+                    res = {"name": name, "brains": ["rules"], "offline": True, "skills": mini["skills"], "jobs": mini["jobs"], "for_bot": []}
             else:
                 o = {"id": rid, "ok": False, "error": "unknown tool"}
             if res is not None:
@@ -833,6 +866,126 @@ def sim_pair_phone(token, relay):
     return got
 
 
+def join_pairing(link, bot="", relay="", wait=60, save=True):
+    """Agent side of a link the PHONE made ("Send to your agent", from=phone): send our key, wait for the
+    phone's, derive and save the same pair code. The code is never printed or sent. Returns it, or None."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(link.strip().strip('"')).query)
+    token = (q.get("t") or [""])[0]
+    if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+        raise SystemExit("not a Swype link from the phone")
+    relay = ((q.get("r") or [""])[0] or relay or os.environ.get("SWYPE_RELAY") or DEFAULT_RELAY).rstrip("/")
+    bot = bot or bot_name()
+    key = ec.generate_private_key(ec.SECP256R1())
+    me = pub_b64(key)
+    since = str(int(time.time()) - 5)
+    post(relay, pair_topic(token), seal(token, json.dumps({"type": "pair_hello", "pub": me, "bot": bot, "ts": int(time.time() * 1000)})))
+    end = time.time() + wait
+    while time.time() < end:
+        try:
+            req = urllib.request.Request("%s/%s/json?since=%s" % (relay, pair_topic(token), since), headers={"User-Agent": "swype-agent"})
+            with urllib.request.urlopen(req, timeout=max(1, min(20, end - time.time()))) as r:
+                for line in r:
+                    ev = json.loads(line)
+                    if ev.get("event") != "message":
+                        continue
+                    p = open_sealed(token, ev.get("message", ""))
+                    j = json.loads(p) if p else {}
+                    if j.get("type") == "pair_ok" and j.get("to") == me:
+                        code = derive_pair_code(key, j["pub"], token)
+                        if save:
+                            save_conf(code, relay, bot or None)
+                        return code
+        except Exception:
+            time.sleep(0.5)
+    return None
+
+
+# ---------- mini server for live streaming (local, free): the mirrored screen as a page + server-sent events ----------
+
+STREAM_PAGE = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Swype live</title><style>body{margin:0;font:15px/1.5 Inter,system-ui,sans-serif;background:#FAF8F4;color:#0E1116}
+.wrap{max-width:460px;margin:24px auto;padding:0 16px}.top{display:flex;align-items:center;gap:10px}.dot{width:9px;height:9px;border-radius:9px;background:#9CA3AF}
+.live .dot{background:#FF8A4C}.card{background:#fff;border:1px solid #ECE8E1;border-radius:24px;padding:18px;margin-top:14px}
+.app{color:#6B7280;font-size:13px}pre{white-space:pre-wrap;margin:8px 0 0;font:13px/1.6 ui-monospace,monospace}.typing{color:#FF8A4C}</style>
+<div class=wrap><div class=top id=top><b>Swype</b><span class=dot></span><span id=st>connecting</span></div>
+<div class=card><div class=app id=app></div><pre id=lines></pre><div class=typing id=typing></div></div>
+<div class=card><div class=app>Events</div><pre id=ev></pre></div></div>
+<script>const q=location.search,ev=[];function show(s){app.textContent=(s.app||'')+(s.age_seconds!=null?'  ·  '+s.age_seconds+'s ago':'');
+lines.textContent=(s.lines||[]).join('\n');typing.textContent=s.typing?'typing: '+s.typing:''}
+fetch('screen'+q).then(r=>r.json()).then(show);const es=new EventSource('events'+q);
+es.onopen=()=>{top.className='top live';st.textContent='live'};es.onerror=()=>{top.className='top';st.textContent='reconnecting'};
+es.onmessage=m=>{const d=JSON.parse(m.data);if(d.screen)show(d.screen);if(d.event&&d.event.kind!='screen'){ev.unshift(d.event.kind+' '+JSON.stringify(d.event).slice(0,140));ev.length=Math.min(ev.length,20);document.getElementById('ev').textContent=ev.join('\n')}}</script>"""
+
+
+class StreamServer:
+    """Serves the live session on 127.0.0.1 only, behind a random key: GET / (page), /screen (JSON),
+    /events (server-sent events: every pushed screen change, typing, confirm, task, wake, mini job)."""
+
+    def __init__(self, live, port=0):
+        self.live, self.key = live, uuid.uuid4().hex
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                u = urllib.parse.urlsplit(self.path)
+                if urllib.parse.parse_qs(u.query).get("k", [""])[0] != outer.key:
+                    self.send_error(403)
+                    return
+                path = u.path.rstrip("/").rsplit("/", 1)[-1]
+                if path in ("", "live"):
+                    body = STREAM_PAGE.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == "screen":
+                    body = json.dumps(dict(outer.live.mirror.as_dict(), **outer.live.status()), ensure_ascii=False).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif path == "events":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    last = outer.live.seq
+                    try:
+                        self.wfile.write(b": open\n\n")
+                        self.wfile.flush()
+                        while not outer.live.stop_ev.is_set():
+                            r = outer.live.wait_events(last, 15)
+                            if not r["events"]:
+                                self.wfile.write(b": keepalive\n\n")
+                            for e in r["events"]:
+                                d = {"event": e, "screen": outer.live.mirror.as_dict()}
+                                self.wfile.write(("data: " + json.dumps(d, ensure_ascii=False) + "\n\n").encode())
+                            last = r["last"]
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                else:
+                    self.send_error(404)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def url(self, path=""):
+        return "http://127.0.0.1:%d/%s?k=%s" % (self.port, path, self.key)
+
+    def close(self):
+        self.httpd.shutdown()
+
+
 # ---------- MCP server (stdio, JSON-RPC 2.0) backed by the live session ----------
 
 MCP_TOOLS = [
@@ -862,11 +1015,32 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "swype_ping", "description": "Check that the phone is online and Swype's remote control is on.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_stream", "description": "Mini server for live streaming: starts (once) a local page and server-sent-event feed of the phone's screen, pushed as it changes. Returns the URLs (127.0.0.1 only). Also starts watching.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_mini", "description": "The small version of you that lives on the phone (named after you, e.g. 'Mini <your name>'): its skills, its job queue, and tasks it kept for you because it could not do them offline.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_mini_handoff", "description": "Hand work to the small on-phone version of you. It runs offline on the phone: now, after in_seconds, at (epoch ms), or every repeat_minutes (>= 15). It accepts only what it can do alone (a taught skill or exact steps like 'open WhatsApp, tap Search'); risky steps still ask the user Confirm/Cancel.",
+     "inputSchema": {"type": "object", "properties": {"task": {"type": "string"}, "in_seconds": {"type": "integer"}, "at": {"type": "integer"},
+                                                       "repeat_minutes": {"type": "integer"}, "id": {"type": "string"}}, "required": ["task"]}},
+    {"name": "swype_mini_teach", "description": "Teach the small on-phone version of you a skill it can run offline: a name, phrases the user may say, and plain steps (tap / type / scroll / back / home / open / wait / read screen).",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "phrases": {"type": "array", "items": {"type": "string"}},
+                                                       "steps": {"type": "string"}}, "required": ["name", "steps"]}},
+    {"name": "swype_mini_forget", "description": "Remove a skill from the small on-phone version of you.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"name": "swype_mini_cancel", "description": "Cancel a job you handed to the small on-phone version of you.",
+     "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "swype_mini_claim", "description": "Take the tasks the small on-phone version of you kept for you (so they are not pushed again). Omit ids to take all.",
+     "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "swype_pair_join", "description": "Pair a NEW phone from the note the person forwarded from Swype ('Send to your agent', a swype://pair?...&from=phone link). Saves the pairing; the code is never shown. Not needed for a phone that is already paired.",
+     "inputSchema": {"type": "object", "properties": {"link": {"type": "string"}}, "required": ["link"]}},
 ]
+
+MINI_TOOLS = {"swype_mini": "mini", "swype_mini_handoff": "handoff", "swype_mini_teach": "teach", "swype_mini_forget": "forget",
+              "swype_mini_cancel": "cancel_job", "swype_mini_claim": "claim"}
 
 
 def mcp(tunnel=True):
-    live = {"obj": None}
+    live, stream = {"obj": None}, {"obj": None}
 
     def L():
         if live["obj"] is None:
@@ -917,6 +1091,23 @@ def mcp(tunnel=True):
             return L().request("set_wake_name", {"name": a["name"]})
         if name == "swype_ping":
             return L().request("ping")
+        if name == "swype_stream":
+            lv = L()
+            if not lv.watching:
+                lv.watch()
+            if stream["obj"] is None:
+                stream["obj"] = StreamServer(lv)
+            s = stream["obj"]
+            return {"ok": True, "result": {"page": s.url(), "events": s.url("events"), "screen": s.url("screen"),
+                                            "watching": lv.watching, "direct": lv.ws is not None}}
+        if name in MINI_TOOLS:
+            return L().request(MINI_TOOLS[name], {k: v for k, v in a.items() if v is not None})
+        if name == "swype_pair_join":
+            code = join_pairing(str(a.get("link", "")))
+            if code and live["obj"]:
+                live["obj"].close()
+                live["obj"] = None
+            return {"ok": bool(code), "result": {"paired": bool(code)}} if code else {"ok": False, "error": "the phone did not answer in 60 s (is Swype open?)"}
         return {"ok": False, "error": "unknown tool"}
 
     for line in sys.stdin:
@@ -929,7 +1120,7 @@ def mcp(tunnel=True):
             continue
         if method == "initialize":
             res = {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                   "capabilities": {"tools": {}}, "serverInfo": {"name": "swype", "version": "0.3.0"}}
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "swype", "version": "0.3.2"}}
         elif method == "tools/list":
             res = {"tools": MCP_TOOLS}
         elif method == "tools/call":
@@ -956,7 +1147,8 @@ def mcp(tunnel=True):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["pair", "pair-link", "ping", "observe", "run", "status", "stop", "mcp", "session",
-                                    "screen", "events", "act", "watch", "unwatch", "wake-name", "sim-phone"])
+                                    "screen", "events", "act", "watch", "unwatch", "wake-name", "sim-phone",
+                                    "mini", "handoff", "teach", "pair-join"])
     ap.add_argument("rest", nargs="*")
     ap.add_argument("--wait", type=float, default=0)
     ap.add_argument("--relay", default="")
@@ -966,6 +1158,7 @@ def main():
     ap.add_argument("--submit", action="store_true")
     ap.add_argument("--after", type=int, default=0)
     ap.add_argument("--no-tunnel", action="store_true")
+    ap.add_argument("--phrase", action="append")
     a = ap.parse_args()
     if a.relay:
         os.environ["SWYPE_RELAY"] = a.relay
@@ -983,6 +1176,12 @@ def main():
         print(link, flush=True)
         code = await_pairing(token, bot, a.relay, wait=a.wait or 600)
         print("Paired; saved to", CONF if code else "", "(code not printed)" if code else "No phone answered in time.")
+        sys.exit(0 if code else 1)
+    if a.cmd == "pair-join":
+        if not a.rest:
+            sys.exit("pair-join needs the link from the phone")
+        code = join_pairing(a.rest[0], a.bot, a.relay, wait=a.wait or 60)
+        print("Paired; saved to " + CONF + " (code not printed)" if code else "The phone did not answer in time. Is Swype open?")
         sys.exit(0 if code else 1)
     if a.cmd == "mcp":
         return mcp(tunnel=not a.no_tunnel)
@@ -1002,6 +1201,19 @@ def main():
             sys.exit("No live session. Start one: swype.py session")
     elif a.cmd == "act":
         r = smart_call("act", parse_act(a.rest, a.into, a.submit), timeout=150)
+    elif a.cmd == "mini":
+        r = smart_call("mini")
+    elif a.cmd == "handoff":
+        if not a.rest:
+            sys.exit("handoff needs a task")
+        args = {"task": " ".join(a.rest)}
+        if a.seconds != 120:
+            args["in_seconds"] = a.seconds
+        r = smart_call("handoff", args)
+    elif a.cmd == "teach":
+        if len(a.rest) < 2:
+            sys.exit('teach needs: NAME "steps" [--phrase ...]')
+        r = smart_call("teach", {"name": a.rest[0], "steps": " ".join(a.rest[1:]), "phrases": a.phrase or []})
     elif a.cmd == "wake-name":
         if not a.rest:
             sys.exit("wake-name needs a name")

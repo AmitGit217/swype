@@ -76,7 +76,7 @@ class LiveSession(private val svc: ControllerService, private val link: () -> Re
 
     /** Things the user must see now go out at once: Confirm / Cancel questions, answers, wake word. */
     fun urgent(kind: String, data: JSONObject) {
-        if (!watching() && kind != "wake") return
+        if (!watching() && kind !in ALWAYS) return
         h.post { link()?.event(kind, data); throttle.sent(System.currentTimeMillis()) }
     }
 
@@ -121,5 +121,7 @@ class LiveSession(private val svc: ControllerService, private val link: () -> Re
         /** Of ntfy.sh's ~250 free messages a day, leave room for replies. */
         const val RELAY_DAILY_CAP = 170
         const val DIRECT_INTERVAL_MS = 150L
+        /** Rare events the bot needs even when it is not watching: wake word, work kept for it, job results. */
+        val ALWAYS = setOf("wake", "for_bot", "job")
     }
 }

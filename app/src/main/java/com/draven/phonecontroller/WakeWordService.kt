@@ -40,7 +40,10 @@ class WakeWordService : Service(), RecognitionListener {
             private set
         @Volatile var listeningFor = ""
             private set
-        private const val CHANNEL = "wake"
+        /** Minimum-importance channel: silent, no status-bar icon, folded at the bottom of the shade. A new id
+         *  because Android never lowers the importance of a channel that already exists ("wake" was LOW). */
+        private const val CHANNEL = "wake_quiet"
+        private const val OLD_CHANNEL = "wake"
         private const val NOTE_ID = 42
         private const val ACTION_STOP = "com.draven.phonecontroller.WAKE_STOP"
 
@@ -84,16 +87,29 @@ class WakeWordService : Service(), RecognitionListener {
 
     private fun startInForeground() {
         val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(CHANNEL, "Listening for the wake name", NotificationManager.IMPORTANCE_LOW))
+        if (Build.VERSION.SDK_INT >= 26) {
+            try { nm.deleteNotificationChannel(OLD_CHANNEL) } catch (_: Exception) { }
+            nm.createNotificationChannel(NotificationChannel(CHANNEL, "Wake name (quiet)", NotificationManager.IMPORTANCE_MIN).apply {
+                setSound(null, null); enableVibration(false); enableLights(false); setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
+                description = "Android requires this while Swype listens. Kept as quiet as Android allows."
+            })
+        }
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getService(this, 1, Intent(this, WakeWordService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(this)
+        // Icon only: no title, no text, no action label, no time. Tapping it opens Swype (the off switch is there).
+        // Android / One UI may still print the app name in the header, or its own "Swype is running" line.
         val n = b.setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle("Listening for \"" + Prefs.wakeName(this).replaceFirstChar { it.uppercase() } + "\"")
-            .setContentText("On this phone only. Tap Stop to turn it off.")
             .setOngoing(true)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_SECRET)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .also {
+                @Suppress("DEPRECATION") it.setPriority(Notification.PRIORITY_MIN)
+                if (Build.VERSION.SDK_INT >= 31) it.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
+            }
             .build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         else startForeground(NOTE_ID, n)
@@ -158,8 +174,15 @@ class WakeWordService : Service(), RecognitionListener {
         comeUp()
     }
 
-    /** Opens the bot's chat app (default Grok Bot). Falls back to Swype itself if it is not installed. */
+    /**
+     * Opens the bot's chat app (default Grok Bot). With the controller on, it opens it verified and taps the
+     * app's "start voice chat" button if wake-call is on. Otherwise it only launches it (or Swype itself).
+     */
     private fun comeUp() {
+        val svc = ControllerService.instance
+        if (svc != null && packageManager.getLaunchIntentForPackage(Prefs.chatApp(this)) != null) {
+            svc.comeUpAndCall(Prefs.chatApp(this), Prefs.wakeCall(this)); return
+        }
         val i = packageManager.getLaunchIntentForPackage(Prefs.chatApp(this)) ?: Intent(this, MainActivity::class.java)
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
         try { startActivity(i) } catch (e: Exception) { StepLog.add("✗ Couldn't open the chat: " + (e.message ?: "")) }

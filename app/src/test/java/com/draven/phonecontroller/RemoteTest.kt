@@ -126,6 +126,11 @@ class RemoteTest {
             val r = PairBootstrap.run(relay, token, 30_000)
             println("kotlin pair result: " + (r?.let { "code_sha=" + RelayCrypto.hexSha(it.first).take(12) + " bot=" + it.second } ?: "none"))
         }
+        val hostToken = System.getenv("SWYPE_INTEROP_HOST_TOKEN")
+        if (hostToken != null) {
+            val r = PairBootstrap.host(relay, hostToken, System.currentTimeMillis() / 1000 - 30, 40_000)
+            println("kotlin host result: " + (r?.let { "code_sha=" + RelayCrypto.hexSha(it.first).take(12) + " bot=" + it.second } ?: "none"))
+        }
         val finished = done.await(90, java.util.concurrent.TimeUnit.SECONDS)
         Thread.sleep(1500)
         link.shutdown()

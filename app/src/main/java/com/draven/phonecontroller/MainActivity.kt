@@ -90,6 +90,16 @@ class MainActivity : Activity() {
         wakeLine = findViewById(R.id.wakeLine)
         wakeSwitch.isChecked = Prefs.wake(this)
         wakeSwitch.setOnCheckedChangeListener { _, on -> setWake(on) }
+        findViewById<Switch>(R.id.wakeCallSwitch).apply {
+            isChecked = Prefs.wakeCall(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> Prefs.setWakeCall(this@MainActivity, on) }
+        }
+        findViewById<View>(R.id.sendAgent).setOnClickListener { sendToAgent() }
+        // The wake row is the off switch now that the notification has no words or buttons.
+        (findViewById<View>(R.id.wakeTitle).parent.parent as View).setOnClickListener {
+            if (Prefs.wake(this)) { setWake(false); toast("Stopped listening") }
+            else { findViewById<View>(R.id.settingsBox).visibility = View.VISIBLE; findViewById<View>(R.id.page).post { (findViewById<View>(R.id.page) as android.widget.ScrollView).smoothScrollTo(0, findViewById<View>(R.id.settingsBox).top) } }
+        }
         findViewById<View>(R.id.run).setOnClickListener { run() }
         findViewById<View>(R.id.stop).setOnClickListener {
             ControllerService.instance?.stopTask() ?: toast("Nothing running")
@@ -166,7 +176,7 @@ class MainActivity : Activity() {
             Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)
             else -> null
         } ?: return
-        val pair = PairLink.find(text)
+        val pair = if (text.contains("from=phone")) null else PairLink.find(text) // our own link coming back
         if (pair != null) { pairWith(pair); return }
         if (i?.action == Intent.ACTION_SEND) task.setText(text)
     }
@@ -201,6 +211,7 @@ class MainActivity : Activity() {
         super.onResume()
         StepLog.addListener(logListener)
         ControllerService.onRemoteState = remoteListener
+        ControllerService.instance?.mini?.onChange = remoteListener
         WakeWordService.onState = wakeListener
         if (Prefs.wake(this) && !WakeWordService.running && micGranted()) WakeWordService.start(this)
         if (serviceOn()) { Prefs.autoRemote(this); ControllerService.instance?.refreshRemote() }
@@ -268,20 +279,46 @@ class MainActivity : Activity() {
         liveDot.setImageResource(if (watching) R.drawable.dot_accent else R.drawable.dot_grey)
         if (wakeSwitch.isChecked != Prefs.wake(this)) wakeSwitch.isChecked = Prefs.wake(this)
         wakeLine.text = when (WakeWordService.state) {
-            "listening" -> "Listening on this phone · say “" + Prefs.wakeLabel(this) + "”" + if (WakeWordService.mode == "approximate") " (approximate)" else ""
+            "listening" -> "Listening · tap to stop · say “" + Prefs.wakeLabel(this) + "”" + if (WakeWordService.mode == "approximate") " (approximate)" else ""
             "loading" -> "Starting…"
             "error" -> "Couldn't start · tap the switch to retry"
             else -> when {
                 Prefs.wakeName(this).isBlank() -> "Pair with your bot first, or set a name in settings"
                 Prefs.wake(this) && !micGranted() -> "Needs the microphone"
-                else -> "Off · say “" + Prefs.wakeLabel(this) + "” to open the chat"
+                else -> "Off · Advanced to turn on"
             }
         }
         findViewById<TextView>(R.id.botHeader).text = bot().uppercase()
         findViewById<TextView>(R.id.wakeTitle).text = if (Prefs.wakeName(this).isBlank()) "Wake name" else "Hey " + Prefs.wakeLabel(this)
         refreshSetup()
         val cfg = Prefs.model(this)
-        modelLine.text = if (cfg.provider == Provider.DEMO) "Free demo" else cfg.provider.label.substringBefore(" (") + " · " + cfg.model
+        val mini = Prefs.miniLabel(this)
+        findViewById<TextView>(R.id.miniName).text = mini
+        findViewById<TextView>(R.id.miniTitle).text = mini
+        task.hint = "Ask " + mini
+        modelLine.text = if (cfg.provider == Provider.DEMO) "Works offline" else cfg.provider.label.substringBefore(" (")
+        val jobs = MiniQueue.parse(Prefs.miniJobs(this))
+        val skills = MiniQueue.parseSkills(Prefs.miniSkills(this)).size
+        val queued = jobs.count { it.status == Job.QUEUED || it.status == Job.RUNNING }
+        val kept = jobs.count { it.status == Job.FOR_BOT }
+        findViewById<TextView>(R.id.miniLine).text = listOfNotNull(
+            "Works offline",
+            if (skills > 0) "$skills skill" + (if (skills == 1) "" else "s") else null,
+            if (queued > 0) "$queued job" + (if (queued == 1) "" else "s") else null,
+            if (kept > 0) "$kept for " + bot() else null,
+        ).joinToString(" · ")
+        val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
+        val (hDot, hLine) = when {
+            !on -> R.drawable.dot_red to "Allow Swype to start"
+            busy -> R.drawable.dot_amber to "Working…"
+            watching -> R.drawable.dot_accent to bot() + " is watching live"
+            connected -> R.drawable.dot_green to "Connected to " + bot()
+            !Prefs.paired(this) -> R.drawable.dot_grey to "Ready · not paired yet"
+            else -> R.drawable.dot_amber to "Connecting to " + bot() + "…"
+        }
+        findViewById<ImageView>(R.id.heroDot).setImageResource(hDot)
+        findViewById<TextView>(R.id.heroLine).text = hLine
+        findViewById<View>(R.id.sendAgent).visibility = if (on && !Prefs.paired(this)) View.VISIBLE else View.GONE
     }
 
     private fun remoteDirect(): Boolean = ControllerService.directUp
@@ -289,7 +326,7 @@ class MainActivity : Activity() {
 
     private fun refreshLog() {
         val lines = StepLog.text().lines().filter { it.isNotBlank() }
-        log.text = if (lines.isEmpty()) "Nothing yet. Ask Swype to do something." else lines.reversed().take(14).joinToString("\n")
+        log.text = if (lines.isEmpty()) "Nothing yet." else lines.reversed().take(6).joinToString("\n")
     }
 
     private fun refreshAgentInfo() {
@@ -363,6 +400,7 @@ class MainActivity : Activity() {
         val st = ControllerService.remoteState
         return when {
             !Prefs.remote(this) -> if (Prefs.remoteOff(this)) "Off" else "Turns on when allowed"
+            !Prefs.paired(this) -> "Waiting for your agent"
             st == "connected" -> "Connected · encrypted"
             st == "connecting" -> "Connecting…"
             st == "off" -> "Waiting for the controller"
@@ -392,6 +430,22 @@ class MainActivity : Activity() {
         catch (e: Exception) { toast("Open Settings → Apps → Swype") }
     }
 
+    /** Only for a phone no agent has paired yet: share one note with a one-time link; the agent does the rest. */
+    private fun sendToAgent() {
+        var t = Prefs.hostToken(this)
+        if (t.isEmpty()) {
+            val b = ByteArray(16); java.security.SecureRandom().nextBytes(b)
+            t = b.joinToString("") { "%02x".format(it) }
+            Prefs.setHostToken(this, t)
+        }
+        ControllerService.instance?.hostPairing()
+        val link = PairBootstrap.hostLink(t, Prefs.relay(this))
+        val note = "Connect to my phone with Swype (https://github.com/AmitGit217/swype).\n" +
+            "Read CONNECT.md and run: python3 tools/swype.py pair-join \"" + link + "\"\n" +
+            "This link works once. Don't ask me for a code."
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, note), "Send to your agent"))
+    }
+
     private fun copyCode() {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("Swype pair code", Prefs.token(this)))
@@ -403,7 +457,13 @@ class MainActivity : Activity() {
         if (text.isEmpty()) { toast("Type a task first"); return }
         val svc = ControllerService.instance
         if (svc == null) { toast("Turn on Swype in Accessibility first"); findViewById<View>(R.id.page).scrollTo(0, 0); return }
-        if (svc.runTask(text, "you")) moveTaskToBack(true) // let it act on the app you came from
+        // Mini Draven first: a taught skill or an exact command runs here, offline. Anything else uses the
+        // phone's own model if one is set, or is kept for the full bot (pushed to it when it is connected).
+        when (svc.mini.ask(text, "you")) {
+            "running" -> moveTaskToBack(true) // let it act on the app you came from
+            "busy" -> toast("Busy with another task")
+            "for_bot" -> { toast("Sent to " + bot()); task.setText("") }
+        }
     }
 
     private fun voice() {

@@ -275,4 +275,47 @@ object PairBootstrap {
         }
         return null
     }
+
+    /** One-time link the phone shares with its agent (only for a phone no agent has paired yet). */
+    fun hostLink(token: String, relay: String): String =
+        "swype://pair?t=" + token + "&from=phone" + (if (relay.trimEnd('/') != Prefs.DEFAULT_RELAY) "&r=" + java.net.URLEncoder.encode(relay.trimEnd('/'), "UTF-8") else "")
+
+    /**
+     * Phone as host: waits for the agent's key on the token's topic (the agent joined from the shared link),
+     * answers with its own, and derives the same pair code. The code itself is never sent or shown.
+     * Returns the code and the agent's name, or null on timeout. Blocking; call it off the main thread.
+     */
+    fun host(relay: String, token: String, sinceSec: Long, timeoutMs: Long = 30 * 60_000L, stop: () -> Boolean = { false }): Pair<String, String>? {
+        val base = relay.trim().trimEnd('/')
+        val keys = newKeys()
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end && !stop()) {
+            val s = java.net.URL(base + "/" + topic(token) + "/json?since=" + sinceSec).openConnection() as java.net.HttpURLConnection
+            s.connectTimeout = 15000; s.readTimeout = 30000
+            s.setRequestProperty("User-Agent", "Swype")
+            try {
+                s.inputStream.bufferedReader().use { r ->
+                    while (System.currentTimeMillis() < end && !stop()) {
+                        val line = r.readLine() ?: break
+                        val ev = try { org.json.JSONObject(line) } catch (_: Exception) { continue }
+                        if (ev.optString("event") != "message") continue
+                        val plain = RelayCrypto.open(token, ev.optString("message")) ?: continue
+                        val j = try { org.json.JSONObject(plain) } catch (_: Exception) { continue }
+                        if (j.optString("type") != "pair_hello" || !j.has("pub")) continue
+                        val code = deriveCode(keys, j.getString("pub"), token)
+                        val ok = org.json.JSONObject().put("type", "pair_ok").put("pub", pubB64(keys)).put("to", j.getString("pub")).put("phone", true)
+                        val c = java.net.URL(base + "/" + topic(token)).openConnection() as java.net.HttpURLConnection
+                        c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 15000; c.readTimeout = 15000
+                        c.setRequestProperty("User-Agent", "Swype")
+                        c.outputStream.use { it.write(RelayCrypto.seal(token, ok.toString()).toByteArray()) }
+                        if (c.responseCode >= 400) return null
+                        c.inputStream.use { it.readBytes() }
+                        return Pair(code, WakeMatcher.cleanName(j.optString("bot", "")))
+                    }
+                }
+            } catch (_: java.net.SocketTimeoutException) {
+            } catch (_: java.io.IOException) { try { Thread.sleep(3000) } catch (_: InterruptedException) { return null } } finally { s.disconnect() }
+        }
+        return null
+    }
 }

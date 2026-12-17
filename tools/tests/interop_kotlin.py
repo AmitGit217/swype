@@ -1,6 +1,6 @@
 """Interop run: tools/swype.py's live session and pair link against the real Kotlin RemoteLink / PairBootstrap.
 Needs the Android build tools. Run: python3 tools/tests/interop_kotlin.py  (not part of the quick unit suite)."""
-import hashlib, json, os, subprocess, sys, threading, time
+import hashlib, json, os, subprocess, sys, threading, time, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -24,7 +24,11 @@ token, link = swype.make_pair_link("Draven", relay)
 pair_box = {}
 threading.Thread(target=lambda: pair_box.update(code=swype.await_pairing(token, "Draven", relay, wait=120, save=False)), daemon=True).start()
 
-env = dict(os.environ, SWYPE_INTEROP_CODE=code, SWYPE_INTEROP_TOKEN=token)
+host_token = os.urandom(16).hex()  # a phone-made link ("Send to your agent"): the Kotlin side hosts, Python joins
+host_link = "swype://pair?t=%s&from=phone&r=%s" % (host_token, urllib.parse.quote(relay, safe=""))
+join_box = {}
+threading.Thread(target=lambda: join_box.update(code=swype.join_pairing(host_link, "Nova", wait=150, save=False)), daemon=True).start()
+env = dict(os.environ, SWYPE_INTEROP_CODE=code, SWYPE_INTEROP_TOKEN=token, SWYPE_INTEROP_HOST_TOKEN=host_token)
 gradle = subprocess.Popen([os.environ.get("GRADLE", "gradle"), "-q", "testDebugUnitTest", "--rerun", "--tests", "*RemoteTest.liveSessionInterop*", "-i"],
                           cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 log = []
@@ -55,10 +59,14 @@ res["gradle_exit"] = gradle.returncode
 want = [l for l in log if "kotlin pair result" in l]
 res["kotlin_pair"] = want[-1].split("kotlin pair result: ")[-1] if want else None
 res["python_pair_code_sha"] = hashlib.sha256(pair_box["code"].encode()).hexdigest()[:12] if pair_box.get("code") else None
+hw = [l for l in log if "kotlin host result" in l]
+res["kotlin_host"] = hw[-1].split("kotlin host result: ")[-1] if hw else None
+res["python_join_code_sha"] = hashlib.sha256(join_box["code"].encode()).hexdigest()[:12] if join_box.get("code") else None
 res["kotlin_saw"] = [l.split("kotlin phone got ")[-1] for l in log if "kotlin phone got" in l]
 print(json.dumps(res, ensure_ascii=False, indent=2))
 ok = (res["watch_ok"] and res["direct"] and res["act_ok"] and res["act_via"] == "direct" and "Hola mamá" in res["typing_events"]
       and res["mirror_lines"][-1] == '[1] field "Hola mamá"' and res["gradle_exit"] == 0
-      and res["kotlin_pair"] and res["python_pair_code_sha"] and res["python_pair_code_sha"] in res["kotlin_pair"])
+      and res["kotlin_pair"] and res["python_pair_code_sha"] and res["python_pair_code_sha"] in res["kotlin_pair"]
+      and res["kotlin_host"] and res["python_join_code_sha"] and res["python_join_code_sha"] in res["kotlin_host"] and "bot=nova" in res["kotlin_host"])
 print("INTEROP", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

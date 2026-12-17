@@ -1,0 +1,158 @@
+package com.draven.phonecontroller
+
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Mini Draven: the small on-phone version of the paired bot. It takes work the full bot hands it (now, later,
+ * or repeating), runs skills the bot taught it, and keeps doing phone tasks when the bot is offline. Anything
+ * it can't do alone is kept for the full bot and pushed to it as a "for_bot" event when it is connected.
+ * Everything runs through the normal Runner, so Confirm / Cancel before send, delete, pay or password stays.
+ */
+class MiniAgent(private val svc: ControllerService) {
+    private val main = Handler(Looper.getMainLooper())
+    private val lock = Any()
+    @Volatile private var currentJob: String? = null
+    @Volatile var onChange: (() -> Unit)? = null
+    private val tick = object : Runnable {
+        override fun run() { try { step() } catch (_: Exception) { }; main.postDelayed(this, 5000) }
+    }
+
+    /** Follows the connected bot: the name comes from bot_name on every request (and set_wake_name / pairing). */
+    fun name() = Prefs.miniLabel(svc)
+
+    fun start() { main.removeCallbacks(tick); main.postDelayed(tick, 2000) }
+    fun shutdown() { main.removeCallbacks(tick) }
+
+    private fun jobs(): List<Job> = MiniQueue.parse(Prefs.miniJobs(svc))
+    private fun save(j: List<Job>) { Prefs.setMiniJobs(svc, MiniQueue.toJson(j)); main.post { onChange?.invoke() } }
+    fun skills(): List<Skill> = MiniQueue.parseSkills(Prefs.miniSkills(svc))
+    private fun newId() = "j" + java.lang.Long.toString(System.currentTimeMillis(), 36) + (100..999).random()
+
+    // ---------- tools the full bot calls ----------
+
+    fun handoff(args: JSONObject): JSONObject {
+        val r = MiniQueue.fromHandoff(args, System.currentTimeMillis(), ::newId)
+        if (r is String) throw IllegalArgumentException(r)
+        val job = r as Job
+        val plan = MiniBrains.plan(job.task, skills())
+        if (plan is MiniPlan.ForBot) throw IllegalArgumentException(name() + " can't do this offline: " + plan.reason +
+            ". Teach it a skill (teach) or run it yourself (run_task / act).")
+        synchronized(lock) { save(MiniQueue.add(jobs(), job)) }
+        StepLog.add("📥 " + name() + " took a job from " + Prefs.botLabel(svc) + ": " + job.task.take(60))
+        main.post { step() }
+        return job.toJson().put("plan", (plan as MiniPlan.Run).via).put("mini", name())
+    }
+
+    fun teach(args: JSONObject): JSONObject {
+        val s = Skill.fromJson(args) ?: throw IllegalArgumentException("name and steps are required")
+        Skill.check(s.steps)?.let { throw IllegalArgumentException(it) }
+        synchronized(lock) {
+            val list = skills().filter { it.name.lowercase() != s.name.lowercase() } + s
+            if (list.size > 100) throw IllegalArgumentException("too many skills (100)")
+            Prefs.setMiniSkills(svc, MiniQueue.skillsJson(list))
+        }
+        StepLog.add("🧠 " + name() + " learned \"" + s.name + "\"")
+        main.post { onChange?.invoke() }
+        return s.toJson().put("skills", skills().size)
+    }
+
+    fun forget(args: JSONObject): JSONObject {
+        val n = args.optString("name", "").trim().lowercase()
+        synchronized(lock) { Prefs.setMiniSkills(svc, MiniQueue.skillsJson(skills().filter { it.name.lowercase() != n })) }
+        main.post { onChange?.invoke() }
+        return JSONObject().put("forgot", n).put("skills", skills().size)
+    }
+
+    fun cancel(args: JSONObject): JSONObject {
+        val id = args.optString("id", "")
+        var found = false
+        synchronized(lock) {
+            save(MiniQueue.update(jobs(), id) { found = true; if (it.status == Job.RUNNING) it else it.copy(status = Job.CANCELLED, repeatMin = 0) })
+        }
+        if (id == currentJob) svc.stopTask()
+        return JSONObject().put("cancelled", found)
+    }
+
+    /** Status for the bot: name, brains, skills and recent jobs (including those kept for the bot). */
+    fun status(): JSONObject {
+        val js = jobs()
+        return JSONObject().put("name", name()).put("brains", JSONArray(MiniBrains.chain.map { it.label }))
+            .put("offline", true).put("skills", JSONArray(skills().map { it.toJson() }))
+            .put("jobs", JSONArray(js.takeLast(25).map { it.toJson() }))
+            .put("for_bot", JSONArray(js.filter { it.status == Job.FOR_BOT }.map { it.toJson() }))
+            .put("running", currentJob ?: JSONObject.NULL)
+    }
+
+    /** The bot took the tasks kept for it: mark them so they are not pushed again. */
+    fun claim(args: JSONObject): JSONObject {
+        val ids = args.optJSONArray("ids")?.let { a -> (0 until a.length()).map { a.optString(it) } }
+        var n = 0
+        synchronized(lock) {
+            save(jobs().map { if (it.status == Job.FOR_BOT && (ids == null || it.id in ids)) { n++; it.copy(status = Job.DONE, result = "taken by " + Prefs.botLabel(svc)) } else it })
+        }
+        return JSONObject().put("claimed", n)
+    }
+
+    // ---------- the phone's owner asks (composer, share) ----------
+
+    /**
+     * Returns what happened: "running", "busy", "for_bot" (kept for the full bot). Runs right away when the
+     * mini agent can do it alone; otherwise uses the phone's own model if one is set, or keeps it for the bot.
+     */
+    fun ask(task: String, source: String): String {
+        val plan = MiniBrains.plan(task, skills())
+        if (plan is MiniPlan.Run) {
+            if (plan.via.startsWith("skill:")) StepLog.add("🧠 " + name() + " · skill \"" + plan.via.removePrefix("skill:") + "\"")
+            return if (svc.runTask(plan.script, source)) "running" else "busy"
+        }
+        if (Prefs.model(svc).provider != Provider.DEMO) return if (svc.runTask(task, source)) "running" else "busy"
+        val job = Job(newId(), task, source, Job.FOR_BOT, "", System.currentTimeMillis(), 0, 0)
+        synchronized(lock) { save(MiniQueue.add(jobs(), job)) }
+        val online = ControllerService.remoteState == "connected"
+        StepLog.add("📤 " + name() + " kept this for " + Prefs.botLabel(svc) + (if (online) "" else " (offline; sent when it connects)") + ": " + task.take(60))
+        svc.pushForBot(job)
+        return "for_bot"
+    }
+
+    // ---------- the loop ----------
+
+    private fun step() {
+        if (svc.isBusy() || currentJob != null) return
+        val now = System.currentTimeMillis()
+        val job = synchronized(lock) {
+            val j = MiniQueue.next(jobs(), now) ?: return
+            save(MiniQueue.update(jobs(), j.id) { it.copy(status = Job.RUNNING) })
+            j
+        }
+        when (val plan = MiniBrains.plan(job.task, skills())) {
+            is MiniPlan.Run -> {
+                currentJob = job.id
+                StepLog.add("🤖 " + name() + " · job " + job.id + (if (plan.via.startsWith("skill:")) " (skill " + plan.via.removePrefix("skill:") + ")" else ""))
+                if (!svc.runTask(plan.script, name() + " · job")) {
+                    currentJob = null
+                    synchronized(lock) { save(MiniQueue.update(jobs(), job.id) { it.copy(status = Job.QUEUED) }) }
+                }
+            }
+            is MiniPlan.ForBot -> synchronized(lock) {
+                save(MiniQueue.update(jobs(), job.id) { it.copy(status = Job.FOR_BOT, result = plan.reason) })
+                svc.pushForBot(job)
+            }
+        }
+    }
+
+    /** Called by the service when any task ends. */
+    fun onTaskDone(result: String) {
+        val id = currentJob ?: return
+        currentJob = null
+        val ok = result.startsWith("✓")
+        synchronized(lock) { save(MiniQueue.finish(jobs(), id, ok, result, System.currentTimeMillis())) }
+        svc.pushJobEvent(jobs().firstOrNull { it.id == id })
+        main.postDelayed({ step() }, 1500)
+    }
+
+    /** Tasks kept for the bot, to push again when it (re)connects. */
+    fun pendingForBot(): List<Job> = jobs().filter { it.status == Job.FOR_BOT }
+}

@@ -1,4 +1,5 @@
 """Tests for tools/swype.py. Run: python3 -m unittest discover -s tools/tests"""
+import urllib.parse
 import json, os, subprocess, sys, tempfile, threading, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -183,6 +184,58 @@ class Pairing(unittest.TestCase):
             srv.shutdown()
 
 
+class PhoneMadeLink(unittest.TestCase):
+    """A new phone shares one note ("Send to your agent"); the agent joins and both derive the same code."""
+
+    def host_phone(self, token, relay, box):
+        # Mirrors Kotlin PairBootstrap.host: wait for the agent's key, answer with ours.
+        from cryptography.hazmat.primitives.asymmetric import ec
+        import urllib.request
+        key = ec.generate_private_key(ec.SECP256R1())
+        since = str(int(time.time()) - 5)
+        end = time.time() + 20
+        while time.time() < end:
+            with urllib.request.urlopen("%s/%s/json?since=%s" % (relay, swype.pair_topic(token), since), timeout=10) as r:
+                for line in r:
+                    ev = json.loads(line)
+                    p = swype.open_sealed(token, ev.get("message", "")) if ev.get("event") == "message" else None
+                    j = json.loads(p) if p else {}
+                    if j.get("type") == "pair_hello":
+                        box["code"] = swype.derive_pair_code(key, j["pub"], token)
+                        box["bot"] = j.get("bot")
+                        swype.post(relay, swype.pair_topic(token), swype.seal(token, json.dumps(
+                            {"type": "pair_ok", "pub": swype.pub_b64(key), "to": j["pub"], "phone": True})))
+                        return
+
+    def test_agent_joins_from_forwarded_note(self):
+        srv = fake_relay.start()
+        relay = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                old = swype.CONF
+                swype.CONF = os.path.join(home, "pair.json")
+                try:
+                    token = os.urandom(16).hex()
+                    link = "swype://pair?t=%s&from=phone&r=%s" % (token, urllib.parse.quote(relay, safe=""))
+                    box = {}
+                    t = threading.Thread(target=self.host_phone, args=(token, relay, box))
+                    t.start()
+                    time.sleep(0.3)
+                    code = swype.join_pairing('"%s"' % link, bot="Jarvis", wait=20)
+                    t.join(10)
+                    self.assertEqual(32, len(code))
+                    self.assertEqual(box["code"], code)
+                    self.assertEqual("Jarvis", box["bot"])  # the phone learns the agent's name: the mini follows it
+                    self.assertNotIn(code, link)
+                    self.assertEqual("Jarvis", json.load(open(swype.CONF))["bot"])
+                    with self.assertRaises(SystemExit):
+                        swype.join_pairing("swype://pair?t=nothex")
+                finally:
+                    swype.CONF = old
+        finally:
+            srv.shutdown()
+
+
 class LiveSession(unittest.TestCase):
     """The live session against the simulated phone: watch, direct link, pushed events, direct actions."""
 
@@ -242,6 +295,26 @@ class LiveSession(unittest.TestCase):
         self.assertEqual("jarvis", ping["wake"]["name"])
         self.assertEqual("✓ Done", task_ev["events"][0]["result"])
 
+    def test_mini_agent_and_stream_through_mcp(self):
+        r = self.mcp([
+            ("swype_mini_teach", {"name": "call mom", "phrases": ["llama a mamá"], "steps": "open WhatsApp, tap \"Mamá\""}),
+            ("swype_mini_handoff", {"task": "open WhatsApp, tap Search"}),
+            ("swype_wait_event", {"after": 0, "wait_seconds": 5, "kinds": ["job"]}),
+            ("swype_mini", {}),
+            ("swype_stream", {}),
+            ("swype_set_wake_name", {"name": "Nova"}),
+            ("swype_mini", {}),
+        ])
+        self.assertEqual([True] * 7, [x[0] for x in r], r)
+        taught, job, job_ev, mini, stream, _, mini2 = [x[1] for x in r]
+        self.assertEqual(1, taught["skills"])
+        self.assertEqual("queued", job["status"])
+        self.assertEqual("done", job_ev["events"][0]["status"])
+        self.assertTrue(mini["name"].startswith("Mini "))
+        self.assertEqual("Mini Nova", mini2["name"])  # follows whichever bot is connected, never hardcoded
+        self.assertTrue(stream["page"].startswith("http://127.0.0.1:"))
+        self.assertIn("k=", stream["events"])
+
     def test_session_daemon_for_cli(self):
         with tempfile.TemporaryDirectory() as d:
             env = dict(self.env, SWYPE_SESSION_SOCK=os.path.join(d, "s.sock"))
@@ -263,6 +336,29 @@ class LiveSession(unittest.TestCase):
                 ev = cli("events", "--wait", "2")
                 self.assertTrue(any(e.get("typing") == "hola" for e in ev["result"]["events"]))
                 self.assertLess(time.time() - t0, 20)
+
+                # Mini server for live streaming: the page, the screen, and pushed events, all local.
+                import urllib.request, urllib.error
+                url = first["stream"]
+                self.assertTrue(url.startswith("http://127.0.0.1:"))
+                with self.assertRaises(urllib.error.HTTPError):
+                    urllib.request.urlopen(url.split("?")[0], timeout=5)  # no key: refused
+                self.assertIn("Swype live", urllib.request.urlopen(url, timeout=5).read().decode())
+                base, q = url.split("?")
+                self.assertEqual("com.whatsapp", json.loads(urllib.request.urlopen(base + "screen?" + q, timeout=5).read())["app"])
+                feed = urllib.request.urlopen(base + "events?" + q, timeout=15)
+                threading.Timer(0.5, lambda: cli("act", "type", "streamed", "--into", "2")).start()
+                got = None
+                end = time.time() + 15
+                while time.time() < end and got is None:
+                    line = feed.readline().decode()
+                    if line.startswith("data: "):
+                        d = json.loads(line[6:])
+                        if d["event"].get("typing") == "streamed":
+                            got = d
+                feed.close()
+                self.assertIsNotNone(got, "typing should stream to the page as it happens")
+                self.assertIn('[2] field "streamed"', got["screen"]["lines"])
             finally:
                 daemon.terminate()
                 daemon.wait(10)

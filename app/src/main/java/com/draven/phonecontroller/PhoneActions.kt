@@ -174,7 +174,8 @@ class PhoneActions(private val svc: ControllerService) {
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(launcher, 0).map { it to it.loadLabel(pm).toString() }
         val q = name.trim().lowercase()
-        val hit = apps.firstOrNull { it.second.lowercase() == q }
+        val hit = apps.firstOrNull { it.first.activityInfo.packageName.lowercase() == q }
+            ?: apps.firstOrNull { it.second.lowercase() == q }
             ?: apps.firstOrNull { it.second.lowercase().startsWith(q) }
             ?: apps.firstOrNull { it.second.lowercase().contains(q) }
             ?: apps.firstOrNull { it.first.activityInfo.packageName.lowercase().contains(q.replace(" ", "")) }

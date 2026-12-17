@@ -59,6 +59,8 @@ object Prefs {
     /** True once a real command from Draven arrived with this pair code: the pairing step ticks itself. */
     fun remoteUsed(c: Context) = p(c).getBoolean("remoteUsed", false)
     fun setRemoteUsed(c: Context, v: Boolean) = p(c).edit().putBoolean("remoteUsed", v).apply()
+    /** Paired = an agent has used this code, or the code came from a pairing exchange that named the bot. */
+    fun paired(c: Context) = remoteUsed(c) || botName(c).isNotBlank()
     fun skipBattery(c: Context) = p(c).getBoolean("skipBattery", false)
     fun setSkipBattery(c: Context, v: Boolean) = p(c).edit().putBoolean("skipBattery", v).apply()
 
@@ -72,6 +74,8 @@ object Prefs {
     fun setWakeNameOverride(c: Context, v: String) = p(c).edit().putString("wakeName", WakeMatcher.cleanName(v)).apply()
     /** The paired bot's display name ("Draven"), or "your bot" before it has said its name. */
     fun botLabel(c: Context) = botName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }.ifBlank { "your bot" }
+    /** The small on-phone version of whichever bot is connected: "Mini Draven", or "Mini agent" before any bot named itself. */
+    fun miniLabel(c: Context) = if (botName(c).isBlank()) "Mini agent" else "Mini " + botLabel(c)
     fun wakeLabel(c: Context) = wakeName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }
 
     /** The name Swype listens for, or "" when no bot has told it a name yet and the user has not set one. */
@@ -98,6 +102,21 @@ object Prefs {
 
     /** Adopts a pair code the bot generated (from a tapped pair link). */
     fun setToken(c: Context, t: String) = p(c).edit().putString("token", t.trim().lowercase()).putBoolean("remoteUsed", false).apply()
+
+    /** Mini agent: its job queue and the skills the full bot taught it (JSON). */
+    fun miniJobs(c: Context) = p(c).getString("miniJobs", "[]")!!
+    fun setMiniJobs(c: Context, v: String) = p(c).edit().putString("miniJobs", v).apply()
+    fun miniSkills(c: Context) = p(c).getString("miniSkills", "[]")!!
+    fun setMiniSkills(c: Context, v: String) = p(c).edit().putString("miniSkills", v).apply()
+
+    /** On the wake name, also tap the chat app's "start voice chat" button. On by default; the bot or the user can turn it off. */
+    fun wakeCall(c: Context) = p(c).getBoolean("wakeCall", true)
+    fun setWakeCall(c: Context, v: Boolean) = p(c).edit().putBoolean("wakeCall", v).apply()
+
+    /** A phone-made one-time pairing token waiting for an agent (only for a phone no agent has paired yet). */
+    fun hostToken(c: Context) = p(c).getString("hostToken", "")!!
+    fun hostSince(c: Context) = p(c).getLong("hostSince", 0L)
+    fun setHostToken(c: Context, t: String) = p(c).edit().putString("hostToken", t).putLong("hostSince", if (t.isEmpty()) 0L else System.currentTimeMillis() / 1000 - 5).apply()
 
     /** Battery dialog is asked automatically once, right after the controller is turned on. */
     fun batteryAsked(c: Context) = p(c).getBoolean("batteryAsked", false)
