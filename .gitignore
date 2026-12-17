@@ -7,3 +7,7 @@ local.properties
 build-log*.txt
 claude-run.log
 __pycache__/
+app/src/main/assets/model-en-us/
+screens/*.tmp
+app/src/test/snapshots/
+design-ref/

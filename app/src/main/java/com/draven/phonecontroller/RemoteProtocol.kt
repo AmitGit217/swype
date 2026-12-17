@@ -5,11 +5,19 @@ import org.json.JSONObject
 /**
  * The Freefall-style tool set Draven uses across the relay. Pure JVM, unit-testable.
  *
+ * Tools: ping, observe, run_task, task_status, stop_task, act (direct tap/type/scroll/back/home/open),
+ *        watch (start or renew the live session: the phone pushes screen changes), unwatch,
+ *        set_wake_name (the bot's name, which the phone listens for if the user turned listening on).
+ *        Any request may carry args.bot_name: the phone remembers it as the default wake name.
  * Request  {"id":"...","ts":<epoch ms>,"tool":"observe|run_task|task_status|stop_task|ping","args":{...}}
  * Response {"id":"...","ok":true,"result":{...}}  or  {"id":"...","ok":false,"error":"..."}
  */
 object RemoteProtocol {
-    val TOOLS = listOf("ping", "observe", "run_task", "task_status", "stop_task")
+    val TOOLS = listOf("ping", "observe", "run_task", "task_status", "stop_task", "act", "watch", "unwatch", "set_wake_name")
+    /** Tools that may wait for the user's Confirm; they run off the listener thread. */
+    val SLOW_TOOLS = setOf("act", "run_task")
+    /** Returned by [parse] for messages that are not commands at all (e.g. our own events echoed back). */
+    const val NOT_A_REQUEST = "not a request"
     const val MAX_AGE_MS = 5 * 60 * 1000L
 
     data class Request(val id: String, val ts: Long, val tool: String, val args: JSONObject)
@@ -20,6 +28,7 @@ object RemoteProtocol {
     /** Parses and checks a decrypted request. Returns an error string instead when it must be refused. */
     fun parse(text: String, now: Long = System.currentTimeMillis()): Any {
         val j = try { JSONObject(text) } catch (e: Exception) { return "not json" }
+        if (j.has("type")) return NOT_A_REQUEST
         val id = j.optString("id", "")
         if (id.isBlank() || id.length > 64) return "missing id"
         val ts = j.optLong("ts", 0L)

@@ -53,6 +53,30 @@ object Prefs {
     fun skipBattery(c: Context) = p(c).getBoolean("skipBattery", false)
     fun setSkipBattery(c: Context, v: Boolean) = p(c).edit().putBoolean("skipBattery", v).apply()
 
+    /**
+     * Wake name: the name of the bot this phone is paired with. The bot tells the phone its name when it
+     * connects (and may change it with the set_wake_name tool); the user can override it in settings.
+     */
+    fun botName(c: Context) = p(c).getString("botName", "")!!.trim()
+    fun setBotName(c: Context, v: String) = p(c).edit().putString("botName", WakeMatcher.cleanName(v)).apply()
+    fun wakeNameOverride(c: Context) = p(c).getString("wakeName", "")!!.trim()
+    fun setWakeNameOverride(c: Context, v: String) = p(c).edit().putString("wakeName", WakeMatcher.cleanName(v)).apply()
+    /** The paired bot's display name ("Draven"), or "your bot" before it has said its name. */
+    fun botLabel(c: Context) = botName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }.ifBlank { "your bot" }
+    fun wakeLabel(c: Context) = wakeName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }
+
+    /** The name Swype listens for, or "" when no bot has told it a name yet and the user has not set one. */
+    fun wakeName(c: Context) = wakeNameOverride(c).ifBlank { botName(c) }
+    /** App to open when the name is heard (the bot's chat app). Default: the Grok Bot app. */
+    fun chatApp(c: Context) = p(c).getString("chatApp", "")!!.trim().ifBlank { "ai.x.grok.bot" }
+    fun setChatApp(c: Context, v: String) = p(c).edit().putString("chatApp", v.trim()).apply()
+
+    /** Wake word: always listening on the phone. Off until the user turns it on. */
+    fun wake(c: Context) = p(c).getBoolean("wake", false)
+    fun setWake(c: Context, v: Boolean) = p(c).edit().putBoolean("wake", v).apply()
+    fun skipWake(c: Context) = p(c).getBoolean("skipWake", false)
+    fun setSkipWake(c: Context, v: Boolean) = p(c).edit().putBoolean("skipWake", v).apply()
+
     /** Set when the user taps a setup button, so the app can come back to the checklist by itself. */
     fun setupPending(c: Context) = p(c).getBoolean("setupPending", false)
     fun setSetupPending(c: Context, v: Boolean) = p(c).edit().putBoolean("setupPending", v).apply()
@@ -62,6 +86,13 @@ object Prefs {
         val t = p(c).getString("token", null)
         return if (t.isNullOrBlank()) newToken(c) else t
     }
+
+    /** Adopts a pair code the bot generated (from a tapped pair link). */
+    fun setToken(c: Context, t: String) = p(c).edit().putString("token", t.trim().lowercase()).putBoolean("remoteUsed", false).apply()
+
+    /** Battery dialog is asked automatically once, right after the controller is turned on. */
+    fun batteryAsked(c: Context) = p(c).getBoolean("batteryAsked", false)
+    fun setBatteryAsked(c: Context, v: Boolean) = p(c).edit().putBoolean("batteryAsked", v).apply()
 
     fun newToken(c: Context): String {
         val b = ByteArray(16)

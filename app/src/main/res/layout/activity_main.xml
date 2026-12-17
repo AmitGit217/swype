@@ -3,420 +3,473 @@
     android:id="@+id/page"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F6F0E8"
+    android:background="@color/page"
     android:fillViewport="true">
 
 <LinearLayout
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:paddingTop="12dp"
+    android:paddingBottom="28dp">
 
-    <!-- Header: name + live status -->
+    <!-- Top bar: mark, name, live status -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:background="@drawable/bg_header"
-        android:padding="20dp">
+        android:layout_height="52dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+        <ImageView
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:src="@drawable/ic_logo"
+            android:contentDescription="Swype" />
         <TextView
-            android:layout_width="wrap_content"
+            style="@style/T.Title"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:text="Swype"
-            android:textColor="#FFFFFF"
-            android:textSize="28sp"
-            android:textStyle="bold" />
-        <TextView
+            android:layout_weight="1"
+            android:layout_marginStart="10dp"
+            android:textSize="19sp"
+            android:text="Swype" />
+        <LinearLayout
+            android:id="@+id/statusChip"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Your AI hands on this phone"
-            android:textColor="#F3D9C9"
-            android:textSize="14sp" />
-        <TextView
-            android:id="@+id/status"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:background="@drawable/bg_pill"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_chip"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:paddingTop="6dp"
-            android:paddingBottom="6dp"
-            android:textColor="#FFFFFF"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-        <TextView
-            android:id="@+id/modelLine"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:textColor="#F3D9C9"
-            android:textSize="13sp" />
+            android:paddingEnd="14dp">
+            <ImageView
+                android:id="@+id/statusDot"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:src="@drawable/dot_green" />
+            <TextView
+                android:id="@+id/status"
+                style="@style/T.Label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:textColor="@color/ink"
+                android:textSize="13sp"
+                android:text="Ready" />
+        </LinearLayout>
     </LinearLayout>
 
-    <!-- Setup checklist: one next step at a time, then the remote-control card -->
-    <LinearLayout
-        android:id="@+id/setupBox"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:orientation="vertical"
-        android:background="@drawable/bg_card"
-        android:padding="16dp">
+    <!-- Guided setup: one next step at a time -->
+    <LinearLayout android:id="@+id/setupBox" style="@style/Card" android:layout_marginTop="8dp" android:layout_marginBottom="6dp">
         <TextView
             android:id="@+id/setupTitle"
+            style="@style/T.Label"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#7A1F1F"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-        <TextView
-            android:id="@+id/setupStep"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:textColor="#2A211C"
-            android:textSize="19sp"
-            android:textStyle="bold" />
-        <TextView
-            android:id="@+id/setupDetail"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:textColor="#3A302B"
-            android:textSize="14sp"
-            android:lineSpacingExtra="3dp" />
-        <Button
-            android:id="@+id/setupGo"
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/btn_run"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="16sp"
-            android:stateListAnimator="@null" />
-        <TextView
-            android:id="@+id/setupAlt"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:padding="6dp"
-            android:gravity="center"
-            android:textColor="#7A1F1F"
-            android:textSize="14sp" />
-        <TextView
+            android:text="GET SET UP" />
+        <LinearLayout
             android:id="@+id/setupList"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:textColor="#6B5D54"
-            android:textSize="14sp"
-            android:lineSpacingExtra="4dp" />
-    </LinearLayout>
-
-    <!-- Task -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:orientation="vertical"
-        android:background="@drawable/bg_card"
-        android:padding="16dp">
-        <EditText
-            android:id="@+id/task"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:background="@drawable/bg_input"
-            android:padding="14dp"
-            android:hint="What should I do?  e.g. open WhatsApp, tap Search"
-            android:inputType="textMultiLine|textCapSentences"
-            android:minLines="3"
-            android:maxLines="6"
-            android:gravity="top"
-            android:textSize="17sp" />
+            android:orientation="vertical" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:orientation="horizontal">
-        <Button
-            android:id="@+id/run"
-            android:layout_width="0dp"
-            android:layout_height="64dp"
-            android:layout_weight="2"
-            android:layout_marginEnd="8dp"
-            android:background="@drawable/btn_run"
-            android:text="▶  Run"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="20sp"
-            android:textStyle="bold"
-            android:stateListAnimator="@null" />
-        <Button
-            android:id="@+id/voice"
-            android:layout_width="0dp"
-            android:layout_height="64dp"
-            android:layout_weight="1"
-            android:layout_marginEnd="8dp"
-            android:background="@drawable/btn_voice"
-            android:text="🎤"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="20sp"
-            android:textStyle="bold"
-            android:stateListAnimator="@null" />
-        <Button
-            android:id="@+id/stop"
-            android:layout_width="0dp"
-            android:layout_height="64dp"
-            android:layout_weight="1.3"
-            android:layout_marginEnd="8dp"
-            android:background="@drawable/btn_stop"
-            android:text="■ Stop"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="20sp"
-            android:textStyle="bold"
-            android:stateListAnimator="@null" />
+            android:background="@drawable/bg_step_now"
+            android:orientation="vertical"
+            android:padding="16dp">
+            <TextView
+                android:id="@+id/setupStep"
+                style="@style/T.Title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content" />
+            <TextView
+                android:id="@+id/setupDetail"
+                style="@style/T.Body"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" />
+            <Button
+                android:id="@+id/setupGo"
+                style="@style/Btn.Primary"
+                android:layout_width="match_parent"
+                android:layout_marginTop="14dp" />
+            <TextView
+                android:id="@+id/setupAlt"
+                style="@style/T.Label"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="40dp"
+                android:layout_marginTop="4dp"
+                android:gravity="center"
+                android:textColor="@color/ink"
+                android:visibility="gone" />
         </LinearLayout>
-        <TextView
-            android:id="@+id/examplesToggle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:padding="4dp"
-            android:text="💡  Examples"
-            android:textColor="#7A1F1F"
-            android:textSize="14sp"
-            android:textStyle="bold" />
-        <TextView
-            android:id="@+id/examples"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:visibility="gone"
-            android:text="@string/examples"
-            android:textColor="#5A4D45"
-            android:textSize="13sp"
-            android:lineSpacingExtra="3dp" />
     </LinearLayout>
 
-    <!-- Step log, newest first -->
+    <!-- Hero with the composer -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_hero"
         android:orientation="vertical"
-        android:background="@drawable/bg_log"
-        android:padding="16dp">
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:paddingTop="30dp"
+        android:paddingBottom="20dp">
+        <TextView
+            style="@style/T.Display"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/hero_title" />
+        <TextView
+            style="@style/T.Body"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:textColor="@color/ink2"
+            android:textSize="15sp"
+            android:text="Your phone, by voice. It reads the screen, then taps, types and scrolls for you." />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:background="@drawable/bg_composer"
+            android:elevation="6dp"
+            android:orientation="vertical"
+            android:padding="14dp">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:src="@drawable/ic_logo" />
+                <TextView
+                    style="@style/T.Label"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:textColor="@color/ink"
+                    android:fontFamily="@font/inter_600"
+                    android:text="Swype" />
+                <ImageView
+                    android:id="@+id/modelDot"
+                    android:layout_width="7dp"
+                    android:layout_height="7dp"
+                    android:src="@drawable/dot_accent" />
+                <TextView
+                    android:id="@+id/modelLine"
+                    style="@style/T.Label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="Free demo" />
+            </LinearLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_field"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="6dp">
+                <ImageButton
+                    android:id="@+id/voice"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="@drawable/btn_mic"
+                    android:src="@drawable/ic_mic"
+                    android:padding="9dp"
+                    android:scaleType="fitCenter"
+                    android:contentDescription="Say a task" />
+                <EditText
+                    android:id="@+id/task"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:minHeight="44dp"
+                    android:background="@null"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="8dp"
+                    android:gravity="center_vertical"
+                    android:hint="Ask Swype to do something"
+                    android:textColorHint="@color/faint"
+                    android:textColor="@color/ink"
+                    android:textSize="15sp"
+                    android:maxLines="4"
+                    android:inputType="textMultiLine|textCapSentences" />
+                <ImageButton
+                    android:id="@+id/run"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="@drawable/btn_send"
+                    android:src="@drawable/ic_arrow_up"
+                    android:padding="9dp"
+                    android:scaleType="fitCenter"
+                    android:contentDescription="Run" />
+            </LinearLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:id="@+id/examplesToggle"
+                    style="@style/T.Label"
+                    android:layout_width="0dp"
+                    android:layout_height="32dp"
+                    android:layout_weight="1"
+                    android:gravity="center_vertical"
+                    android:text="Examples" />
+                <LinearLayout
+                    android:id="@+id/stop"
+                    android:visibility="gone"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:background="@drawable/btn_stop"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="14dp">
+                    <ImageView
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:src="@drawable/ic_stop" />
+                    <TextView
+                        style="@style/T.Label"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:textColor="@color/red"
+                        android:text="Stop" />
+                </LinearLayout>
+            </LinearLayout>
+            <TextView
+                android:id="@+id/examples"
+                style="@style/T.Body"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:textSize="13sp"
+                android:text="@string/examples"
+                android:visibility="gone" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Draven: remote control, live view, wake word -->
+    <LinearLayout style="@style/Card" android:paddingTop="16dp" android:paddingBottom="8dp">
+        <TextView
+            android:id="@+id/botHeader"
+            style="@style/T.Label"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="YOUR BOT" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="60dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/ic_globe" />
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="14dp"
+                android:orientation="vertical">
+                <TextView style="@style/T.Row" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Remote control" />
+                <TextView
+                    android:id="@+id/remoteLine"
+                    style="@style/T.Label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Off" />
+            </LinearLayout>
+            <Switch android:id="@+id/remoteSwitch" style="@style/Toggle" />
+        </LinearLayout>
+        <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="36dp" android:background="@color/line" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="60dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/ic_eye" />
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="14dp"
+                android:orientation="vertical">
+                <TextView style="@style/T.Row" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Live view" />
+                <TextView
+                    android:id="@+id/liveLine"
+                    style="@style/T.Label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Not watching" />
+            </LinearLayout>
+            <ImageView android:id="@+id/liveDot" android:layout_width="8dp" android:layout_height="8dp" android:layout_marginEnd="14dp" android:src="@drawable/dot_grey" />
+        </LinearLayout>
+        <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="36dp" android:background="@color/line" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="60dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/ic_wave" />
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="14dp"
+                android:orientation="vertical">
+                <TextView android:id="@+id/wakeTitle" style="@style/T.Row" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Wake name" />
+                <TextView
+                    android:id="@+id/wakeLine"
+                    style="@style/T.Label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="Off" />
+            </LinearLayout>
+            <Switch android:id="@+id/wakeSwitch" style="@style/Toggle" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Now: what it did, newest first -->
+    <LinearLayout style="@style/Card">
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
             <TextView
+                style="@style/T.Title"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="📜  Steps  ·  newest first"
-                android:textColor="#F6F0E8"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-            <TextView
+                android:text="Now" />
+            <ImageView
                 android:id="@+id/clearLog"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
                 android:padding="8dp"
-                android:text="🗑"
-                android:textSize="18sp" />
+                android:src="@drawable/ic_clear"
+                android:contentDescription="Clear" />
         </LinearLayout>
         <TextView
             android:id="@+id/log"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:minHeight="140dp"
-            android:fontFamily="monospace"
-            android:textColor="#E8DDD2"
+            android:maxLines="14"
+            android:ellipsize="end"
+            android:fontFamily="@font/inter_400"
+            android:lineSpacingExtra="6dp"
+            android:textColor="@color/ink2"
             android:textSize="13sp"
-            android:lineSpacingExtra="4dp"
             android:textIsSelectable="true" />
     </LinearLayout>
 
-    <!-- Settings (collapsed) -->
-    <TextView
-        android:id="@+id/settingsToggle"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginTop="12dp"
-        android:background="@drawable/btn_soft"
-        android:gravity="center"
-        android:text="⚙  Brain &amp; agents"
-        android:textColor="#3A302B"
-        android:textSize="16sp"
-        android:textStyle="bold" />
+    <!-- Settings -->
+    <LinearLayout style="@style/Card" android:paddingTop="6dp" android:paddingBottom="6dp">
+        <LinearLayout
+            android:id="@+id/settingsToggle"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <ImageView android:layout_width="22dp" android:layout_height="22dp" android:src="@drawable/ic_sliders" />
+            <TextView
+                style="@style/T.Row"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="14dp"
+                android:text="Advanced" />
+            <ImageView android:layout_width="20dp" android:layout_height="20dp" android:src="@drawable/ic_chevron" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/settingsBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingBottom="14dp"
+            android:visibility="gone">
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="MODEL" />
+            <Spinner
+                android:id="@+id/provider"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_field" />
+            <EditText android:id="@+id/model" style="@style/Field" android:hint="Model" />
+            <EditText android:id="@+id/baseUrl" style="@style/Field" android:hint="Base URL" android:inputType="textUri" />
+            <EditText android:id="@+id/apiKey" style="@style/Field" android:hint="API key" android:inputType="textPassword" />
+            <TextView android:id="@+id/providerHint" style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:textSize="12sp" />
+
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="WAKE NAME" />
+            <EditText android:id="@+id/wakeNameField" style="@style/Field" android:hint="Your bot's name" android:inputType="textPersonName|textCapWords" />
+            <TextView style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:textSize="12sp" android:text="Leave empty to use the name your paired bot gives. Listening stays off until you turn it on." />
+
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="RELAY" />
+            <EditText android:id="@+id/relayUrl" style="@style/Field" android:hint="https://ntfy.sh (default)" android:inputType="textUri" />
+            <Button android:id="@+id/save" style="@style/Btn.Primary" android:layout_width="match_parent" android:layout_marginTop="12dp" android:text="Save" />
+
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="20dp" android:text="OTHER AGENTS ON THIS PHONE" />
+            <Switch android:id="@+id/allowIntents" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Accept tasks from other apps" />
+            <Switch android:id="@+id/localServer" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Local endpoint on 127.0.0.1" />
+            <TextView
+                android:id="@+id/agentInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_field"
+                android:padding="12dp"
+                android:fontFamily="monospace"
+                android:textColor="@color/ink2"
+                android:textSize="11sp"
+                android:textIsSelectable="true" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+                <Button android:id="@+id/copyToken" style="@style/Btn.Soft" android:layout_width="0dp" android:layout_weight="1" android:layout_marginEnd="8dp" android:text="Copy pair code" />
+                <Button android:id="@+id/newToken" style="@style/Btn.Soft" android:layout_width="0dp" android:layout_weight="1" android:text="New pair code" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
 
     <LinearLayout
-        android:id="@+id/settingsBox"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="vertical"
-        android:background="@drawable/bg_card"
-        android:padding="16dp"
-        android:visibility="gone">
+        android:layout_marginTop="18dp"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp">
+        <ImageView android:layout_width="16dp" android:layout_height="16dp" android:src="@drawable/ic_shield" />
         <TextView
+            style="@style/T.Label"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="🧠  Brain"
-            android:textColor="#7A1F1F"
-            android:textSize="17sp"
-            android:textStyle="bold" />
-        <Spinner
-            android:id="@+id/provider"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="6dp" />
-            <EditText
-                android:id="@+id/model"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_input"
-                android:padding="12dp"
-                android:hint="Model name"
-                android:textSize="15sp"
-                android:singleLine="true" />
-            <EditText
-                android:id="@+id/baseUrl"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_input"
-                android:padding="12dp"
-                android:hint="Base URL"
-                android:textSize="15sp"
-                android:singleLine="true"
-                android:inputType="textUri" />
-            <EditText
-                android:id="@+id/apiKey"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_input"
-                android:padding="12dp"
-                android:hint="Your API key (stays on this phone)"
-                android:textSize="15sp"
-                android:singleLine="true"
-                android:inputType="textPassword" />
-        <TextView
-            android:id="@+id/providerHint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:textColor="#6B5D54"
-            android:textSize="12sp" />
-        <Button
-            android:id="@+id/save"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/btn_run"
-            android:text="💾  Save"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="16sp"
-            android:stateListAnimator="@null" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="🌐  Remote control (Draven)"
-            android:textColor="#7A1F1F"
-            android:textSize="17sp"
-            android:textStyle="bold" />
-        <Switch
-            android:id="@+id/remoteSwitch"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:text="🌐  Let Draven control this phone"
-            android:textSize="15sp" />
-        <EditText
-            android:id="@+id/relayUrl"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginTop="6dp"
-            android:background="@drawable/bg_input"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:hint="Relay (default https://ntfy.sh)"
-            android:inputType="textUri"
-            android:textSize="14sp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:text="🔗  Other agents"
-            android:textColor="#7A1F1F"
-            android:textSize="17sp"
-            android:textStyle="bold" />
-        <Switch
-            android:id="@+id/allowIntents"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:text="📨  Accept tasks from other apps (intent)"
-            android:textSize="15sp" />
-        <Switch
-            android:id="@+id/localServer"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:text="🔌  Local endpoint 127.0.0.1:8765"
-            android:textSize="15sp" />
-        <TextView
-            android:id="@+id/agentInfo"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:background="@drawable/bg_input"
-            android:padding="10dp"
-            android:fontFamily="monospace"
-            android:textColor="#3A302B"
-            android:textSize="11sp"
-            android:textIsSelectable="true" />
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:orientation="horizontal">
-            <Button
-                android:id="@+id/copyToken"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_weight="1"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/btn_soft"
-                android:text="📋  Copy pair code"
-                android:textAllCaps="false"
-                android:stateListAnimator="@null" />
-            <Button
-                android:id="@+id/newToken"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_weight="1"
-                android:background="@drawable/btn_soft"
-                android:text="🔄  New pair code"
-                android:textAllCaps="false"
-                android:stateListAnimator="@null" />
-        </LinearLayout>
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="🛡  Every task, from you or an agent, still asks you before send, delete, pay, submit or password."
-            android:textColor="#6B5D54"
-            android:textSize="12sp" />
+            android:layout_marginStart="8dp"
+            android:text="Asks you before send, delete, pay or passwords." />
     </LinearLayout>
 </LinearLayout>
 </ScrollView>

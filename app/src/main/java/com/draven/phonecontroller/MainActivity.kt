@@ -21,6 +21,10 @@ import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.ImageView
+import android.Manifest
+import android.content.pm.PackageManager
+import android.view.Gravity
 import android.widget.Toast
 
 class MainActivity : Activity() {
@@ -32,7 +36,13 @@ class MainActivity : Activity() {
     private lateinit var setupDetail: TextView
     private lateinit var setupGo: Button
     private lateinit var setupAlt: TextView
-    private lateinit var setupList: TextView
+    private lateinit var setupList: LinearLayout
+    private lateinit var statusDot: ImageView
+    private lateinit var remoteLine: TextView
+    private lateinit var liveLine: TextView
+    private lateinit var liveDot: ImageView
+    private lateinit var wakeSwitch: Switch
+    private lateinit var wakeLine: TextView
     private lateinit var remoteSwitch: Switch
     private lateinit var relayUrl: EditText
     private lateinit var task: EditText
@@ -47,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var agentInfo: TextView
     private val logListener: () -> Unit = { refreshLog(); refreshStatus() }
     private val remoteListener: () -> Unit = { refreshStatus() }
+    private val wakeListener: () -> Unit = { runOnUiThread { refreshStatus() } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,12 +84,20 @@ class MainActivity : Activity() {
         setupList = findViewById(R.id.setupList)
         remoteSwitch = findViewById(R.id.remoteSwitch)
         relayUrl = findViewById(R.id.relayUrl)
-        findViewById<Button>(R.id.run).setOnClickListener { run() }
-        findViewById<Button>(R.id.stop).setOnClickListener {
+        statusDot = findViewById(R.id.statusDot)
+        remoteLine = findViewById(R.id.remoteLine)
+        liveLine = findViewById(R.id.liveLine)
+        liveDot = findViewById(R.id.liveDot)
+        wakeSwitch = findViewById(R.id.wakeSwitch)
+        wakeLine = findViewById(R.id.wakeLine)
+        wakeSwitch.isChecked = Prefs.wake(this)
+        wakeSwitch.setOnCheckedChangeListener { _, on -> setWake(on) }
+        findViewById<View>(R.id.run).setOnClickListener { run() }
+        findViewById<View>(R.id.stop).setOnClickListener {
             ControllerService.instance?.stopTask() ?: toast("Nothing running")
         }
-        findViewById<Button>(R.id.voice).setOnClickListener { voice() }
-        findViewById<TextView>(R.id.clearLog).setOnClickListener { StepLog.clear() }
+        findViewById<View>(R.id.voice).setOnClickListener { voice() }
+        findViewById<View>(R.id.clearLog).setOnClickListener { StepLog.clear() }
         toggle(R.id.examplesToggle, R.id.examples)
         toggle(R.id.settingsToggle, R.id.settingsBox)
 
@@ -97,11 +116,17 @@ class MainActivity : Activity() {
             val p = Provider.values()[provider.selectedItemPosition]
             Prefs.saveModel(this, p, model.text.toString(), baseUrl.text.toString(), apiKey.text.toString())
             Prefs.setRelay(this, relayUrl.text.toString())
+            val wn = findViewById<EditText>(R.id.wakeNameField).text.toString()
+            if (WakeMatcher.cleanName(wn) != Prefs.wakeNameOverride(this)) { Prefs.setWakeNameOverride(this, wn); WakeWordService.restartIfRunning(this) }
             ControllerService.instance?.refreshRemote()
-            toast("✓ Saved: " + p.label)
+            toast("Saved · " + p.label)
             refreshStatus()
         }
 
+        findViewById<EditText>(R.id.wakeNameField).apply {
+            setText(Prefs.wakeNameOverride(this@MainActivity))
+            hint = if (Prefs.botName(this@MainActivity).isBlank()) "Your bot's name" else "Default: " + Prefs.botLabel(this@MainActivity)
+        }
         relayUrl.setText(Prefs.relay(this).takeIf { it != Prefs.DEFAULT_RELAY } ?: "")
         remoteSwitch.isChecked = Prefs.remote(this)
         remoteSwitch.setOnCheckedChangeListener { _, on -> setRemote(on) }
@@ -116,13 +141,13 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.copyToken).setOnClickListener {
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                 .setPrimaryClip(ClipData.newPlainText("Swype token", Prefs.token(this)))
-            toast("📋 Pair code copied")
+            toast("Pair code copied")
         }
         findViewById<Button>(R.id.newToken).setOnClickListener {
             Prefs.newToken(this)
             ControllerService.instance?.refreshRemote()
             refreshAgentInfo(); refreshStatus()
-            toast("🔄 New code · old one no longer works")
+            toast("New code · the old one no longer works")
         }
         refreshAgentInfo()
         handleShare(intent)
@@ -133,15 +158,52 @@ class MainActivity : Activity() {
         handleShare(intent)
     }
 
-    /** Text shared from any app (or agent) lands in the task box. It never runs by itself. */
+    /**
+     * A pair link from the bot (tapped, or shared into Swype) pairs at once. Other shared text lands in the
+     * task box and never runs by itself.
+     */
     private fun handleShare(i: Intent?) {
-        if (i?.action == Intent.ACTION_SEND) i.getStringExtra(Intent.EXTRA_TEXT)?.let { task.setText(it) }
+        val text = when (i?.action) {
+            Intent.ACTION_VIEW -> i.dataString
+            Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)
+            else -> null
+        } ?: return
+        val pair = PairLink.find(text)
+        if (pair != null) { pairWith(pair); return }
+        if (i?.action == Intent.ACTION_SEND) task.setText(text)
+    }
+
+    private fun pairWith(p: PairLink.Pair) {
+        if (p.relay.isNotEmpty()) Prefs.setRelay(this, p.relay)
+        if (p.code.isNotEmpty()) { adopt(p.code, p.bot); return }
+        toast("Connecting to " + (p.bot.ifBlank { "your bot" }).replaceFirstChar { it.uppercase() } + "…")
+        val relay = Prefs.relay(this)
+        Thread {
+            val r = try { PairBootstrap.run(relay, p.token) } catch (e: Exception) { null }
+            runOnUiThread {
+                if (r == null) toast("Couldn't connect. Ask your bot for a new link.")
+                else adopt(r.first, r.second.ifBlank { p.bot })
+            }
+        }.start()
+    }
+
+    private fun adopt(code: String, botName: String) {
+        Prefs.setToken(this, code)
+        if (botName.isNotEmpty()) Prefs.setBotName(this, botName)
+        Prefs.setRemote(this, true)
+        ControllerService.instance?.refreshRemote()
+        StepLog.add("🤝 Paired with " + Prefs.botLabel(this) + " from its link")
+        toast("Paired with " + bot())
+        refreshAgentInfo()
+        refreshStatus()
     }
 
     override fun onResume() {
         super.onResume()
         StepLog.addListener(logListener)
         ControllerService.onRemoteState = remoteListener
+        WakeWordService.onState = wakeListener
+        if (Prefs.wake(this) && !WakeWordService.running && micGranted()) WakeWordService.start(this)
         refreshLog()
         refreshStatus()
     }
@@ -149,6 +211,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         StepLog.removeListener(logListener)
         if (ControllerService.onRemoteState === remoteListener) ControllerService.onRemoteState = null
+        if (WakeWordService.onState === wakeListener) WakeWordService.onState = null
         super.onPause()
     }
 
@@ -168,8 +231,8 @@ class MainActivity : Activity() {
         baseUrl.hint = "Base URL  (default " + p.defaultBase + ")"
         apiKey.hint = if (p.needsKey) "Your " + p.label + " API key" else "API key (optional)"
         providerHint.text = if (demo)
-            "🆓 Free, offline. Understands exact commands: tap, type, scroll, back, home, open, wait, read screen."
-        else "🔑 Uses your own key. Calls go straight from this phone to " + p.label + ". Exact commands still run free."
+            "Free and offline. Understands exact commands: tap, type, scroll, back, home, open, wait, read screen."
+        else "Uses your own key. Calls go straight from this phone to " + p.label + ". Exact commands still run free."
     }
 
     private fun serviceOn(): Boolean {
@@ -180,21 +243,53 @@ class MainActivity : Activity() {
 
     private fun refreshStatus() {
         val on = serviceOn()
-        val busy = ControllerService.instance?.isBusy() == true
-        status.text = when {
-            !on -> "🔴  Off · turn on below"
-            busy -> "🟡  Working…"
-            else -> "🟢  Ready"
+        val svc = ControllerService.instance
+        val busy = svc?.isBusy() == true
+        val watching = svc?.let { it.live.watching() } == true
+        val (dot, label) = when {
+            !on -> R.drawable.dot_red to "Off"
+            busy -> R.drawable.dot_amber to "Working"
+            WakeWordService.state == "listening" -> R.drawable.dot_accent to "Listening"
+            watching -> R.drawable.dot_accent to "Live"
+            Prefs.remote(this) && ControllerService.remoteState == "connected" -> R.drawable.dot_green to "Connected"
+            else -> R.drawable.dot_green to "Ready"
         }
+        statusDot.setImageResource(dot)
+        findViewById<View>(R.id.stop).visibility = if (busy) View.VISIBLE else View.GONE
+        status.text = label
         if (remoteSwitch.isChecked != Prefs.remote(this)) remoteSwitch.isChecked = Prefs.remote(this)
+        remoteLine.text = remoteLabel()
+        liveLine.text = when {
+            !Prefs.remote(this) -> "Needs remote control"
+            watching && remoteDirect() -> bot() + " is watching · live link"
+            watching -> bot() + " is watching · relay"
+            else -> "Not watching"
+        }
+        liveDot.setImageResource(if (watching) R.drawable.dot_accent else R.drawable.dot_grey)
+        if (wakeSwitch.isChecked != Prefs.wake(this)) wakeSwitch.isChecked = Prefs.wake(this)
+        wakeLine.text = when (WakeWordService.state) {
+            "listening" -> "Listening on this phone · say “" + Prefs.wakeLabel(this) + "”" + if (WakeWordService.mode == "approximate") " (approximate)" else ""
+            "loading" -> "Starting…"
+            "error" -> "Couldn't start · tap the switch to retry"
+            else -> when {
+                Prefs.wakeName(this).isBlank() -> "Pair with your bot first, or set a name in settings"
+                Prefs.wake(this) && !micGranted() -> "Needs the microphone"
+                else -> "Off · say “" + Prefs.wakeLabel(this) + "” to open the chat"
+            }
+        }
+        findViewById<TextView>(R.id.botHeader).text = bot().uppercase()
+        findViewById<TextView>(R.id.wakeTitle).text = if (Prefs.wakeName(this).isBlank()) "Wake name" else "Hey " + Prefs.wakeLabel(this)
         refreshSetup()
         val cfg = Prefs.model(this)
-        modelLine.text = "🧠  " + (if (cfg.provider == Provider.DEMO) "Free demo" else cfg.provider.label + " · " + cfg.model)
+        modelLine.text = if (cfg.provider == Provider.DEMO) "Free demo" else cfg.provider.label.substringBefore(" (") + " · " + cfg.model
     }
+
+    private fun remoteDirect(): Boolean = ControllerService.directUp
+    private fun bot(): String = Prefs.botLabel(this).replaceFirstChar { it.uppercase() }
 
     private fun refreshLog() {
         val lines = StepLog.text().lines().filter { it.isNotBlank() }
-        log.text = if (lines.isEmpty()) "No steps yet. Type a task and tap ▶ Run." else lines.reversed().joinToString("\n")
+        log.text = if (lines.isEmpty()) "Nothing yet. Ask Swype to do something." else lines.reversed().take(14).joinToString("\n")
     }
 
     private fun refreshAgentInfo() {
@@ -208,99 +303,138 @@ class MainActivity : Activity() {
 
     // ---------- Setup checklist: one clear next step at a time ----------
 
-    private enum class Step { ACCESSIBILITY, REMOTE, BATTERY, PAIR, DONE }
+    private enum class Step { ACCESSIBILITY, PAIR, BATTERY, DONE }
 
     private fun batteryOk(): Boolean =
         Prefs.skipBattery(this) || (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
 
+    /** Only what Android forces the user to tap, plus the pair link. Everything else happens by itself. */
     private fun nextStep(): Step = when {
         !serviceOn() -> Step.ACCESSIBILITY
-        !Prefs.remote(this) -> Step.REMOTE
+        !Prefs.remote(this) || !paired() -> Step.PAIR
         !batteryOk() -> Step.BATTERY
-        !Prefs.remoteUsed(this) -> Step.PAIR
         else -> Step.DONE
+    }
+
+    /** Paired = the bot has connected with this code, or the code came from the bot's own link. */
+    private fun paired() = Prefs.remoteUsed(this) || Prefs.botName(this).isNotBlank()
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun stepRow(state: Int, label: String): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(36) }
+        row.addView(ImageView(this).apply {
+            setImageResource(when (state) { 2 -> R.drawable.step_done; 1 -> R.drawable.step_now; else -> R.drawable.step_todo })
+        }, LinearLayout.LayoutParams(dp(22), dp(22)))
+        row.addView(TextView(this).apply {
+            text = label
+            textSize = 15f
+            typeface = resources.getFont(if (state == 1) R.font.inter_600 else R.font.inter_400)
+            setTextColor(getColor(if (state == 0) R.color.muted else R.color.ink))
+            setPadding(dp(12), 0, 0, 0)
+        })
+        return row
     }
 
     private fun refreshSetup() {
         val step = nextStep()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        fun tick(done: Boolean, label: String) = (if (done) "✅  " else "⬜  ") + label
-        setupList.text = listOf(
-            tick(serviceOn(), "Controller on"),
-            tick(Prefs.remote(this), "Remote control on"),
-            tick(pm.isIgnoringBatteryOptimizations(packageName), "Stays awake for Draven" + if (Prefs.skipBattery(this) && !pm.isIgnoringBatteryOptimizations(packageName)) " (skipped)" else ""),
-            tick(Prefs.remoteUsed(this), "Paired with Draven"),
-        ).joinToString("\n")
+        val items = listOf(
+            Step.ACCESSIBILITY to "Allow Swype to see and tap",
+            Step.PAIR to "Connect to " + Prefs.botLabel(this),
+            Step.BATTERY to "Stay reachable" + if (Prefs.skipBattery(this) && !pm.isIgnoringBatteryOptimizations(packageName)) " (skipped)" else "",
+        )
+        val done = mapOf(Step.ACCESSIBILITY to serviceOn(), Step.PAIR to (Prefs.remote(this) && paired()), Step.BATTERY to batteryOk())
+        setupList.removeAllViews()
+        for ((st, label) in items) setupList.addView(stepRow(if (st == step) 1 else if (done[st] == true) 2 else 0, label))
         setupAlt.visibility = View.GONE
         setupAlt.setOnClickListener(null)
-        val n = step.ordinal + 1
-        setupTitle.text = if (step == Step.DONE) "🌐  REMOTE CONTROL" else "SETUP · STEP " + n + " OF 4"
+        setupTitle.text = "GET SET UP · " + (items.indexOfFirst { it.first == step } + 1).coerceAtLeast(1) + " OF 3"
         when (step) {
             Step.ACCESSIBILITY -> {
                 setupStep.text = "Turn on Swype Controller"
-                setupDetail.text = "Tap the button → Swype Controller → On → Allow.\nSwype comes back here by itself."
-                setupGo.text = "⚙  Open accessibility"
+                setupDetail.text = "Android asks you once: Swype Controller, On, Allow. Swype comes back here by itself."
+                setupGo.text = "Open accessibility"
                 setupGo.setOnClickListener { openAccessibility() }
                 if (Build.VERSION.SDK_INT >= 33) {
                     setupAlt.visibility = View.VISIBLE
-                    setupAlt.text = "Switch greyed out? Tap here → ⋮ → Allow restricted settings, then try again"
+                    setupAlt.text = "Switch greyed out? Tap here, then ⋮, Allow restricted settings"
                     setupAlt.setOnClickListener { openAppInfo() }
                 }
             }
-            Step.REMOTE -> {
-                setupStep.text = "Let Draven control this phone"
-                setupDetail.text = "Works over the internet through a free, end-to-end encrypted relay. Only your pair code can send tasks. Send, delete, pay and passwords still ask you."
-                setupGo.text = "🌐  Turn on remote control"
-                setupGo.setOnClickListener { setRemote(true) }
-                setupAlt.visibility = View.VISIBLE
-                setupAlt.text = "Not now"
-                setupAlt.setOnClickListener { setupBox.visibility = View.GONE }
+            Step.PAIR -> {
+                setupStep.text = "Tap the link " + Prefs.botLabel(this) + " sends you"
+                setupDetail.text = "Ask your bot to connect Swype. It sends you a link; one tap pairs this phone. End-to-end encrypted, and send, delete, pay and passwords still ask you."
+                setupGo.text = "Share a code instead"
+                setupGo.setOnClickListener { Prefs.setRemote(this, true); ControllerService.instance?.refreshRemote(); sharePairCode() }
             }
             Step.BATTERY -> {
-                setupStep.text = "Keep Swype awake"
-                setupDetail.text = "So Draven can reach the phone when the screen is off. One tap: Allow."
-                setupGo.text = "🔋  Allow"
+                setupStep.text = "Stay reachable"
+                setupDetail.text = "So " + Prefs.botLabel(this) + " can reach the phone when the screen is off."
+                setupGo.text = "Allow"
                 setupGo.setOnClickListener { askBattery() }
                 setupAlt.visibility = View.VISIBLE
                 setupAlt.text = "Skip"
                 setupAlt.setOnClickListener { Prefs.setSkipBattery(this, true); refreshStatus() }
+                // Ask once by itself (Android shows its own one-tap dialog).
+                if (!Prefs.batteryAsked(this)) { Prefs.setBatteryAsked(this, true); askBattery() }
             }
-            Step.PAIR -> {
-                setupStep.text = "Send your pair code to Draven"
-                setupDetail.text = "Code: " + Prefs.token(this) + "\nRelay: " + remoteLabel() +
-                    "\nThis ticks itself when Draven connects."
-                setupGo.text = "📤  Share pair code"
-                setupGo.setOnClickListener { sharePairCode() }
-                setupAlt.visibility = View.VISIBLE
-                setupAlt.text = "📋  Copy code"
-                setupAlt.setOnClickListener { copyCode() }
-            }
-            Step.DONE -> {
-                setupStep.text = remoteLabel()
-                setupDetail.text = "Draven can observe the screen and run tasks. Risky steps still ask you here."
-                setupGo.text = "■  Turn off remote control"
-                setupGo.setOnClickListener { setRemote(false) }
-            }
+            Step.DONE -> {}
         }
-        if (step != Step.REMOTE && step != Step.DONE) setupBox.visibility = View.VISIBLE
-        if (step == Step.DONE && !Prefs.remote(this)) setupBox.visibility = View.GONE
+        setupBox.visibility = if (step == Step.DONE) View.GONE else View.VISIBLE
+    }
+
+    // ---------- Wake word ----------
+
+    private fun micGranted() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun setWake(on: Boolean) {
+        if (on && Prefs.wakeName(this).isBlank()) {
+            toast("Set a wake name first: Advanced → Wake name")
+            wakeSwitch.isChecked = false
+            findViewById<View>(R.id.settingsBox).visibility = View.VISIBLE
+            return
+        }
+        if (!on) {
+            Prefs.setWake(this, false)
+            WakeWordService.stop(this)
+            refreshStatus()
+            return
+        }
+        val need = ArrayList<String>()
+        if (!micGranted()) need.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (need.isNotEmpty()) { requestPermissions(need.toTypedArray(), MIC); return }
+        Prefs.setWake(this, true)
+        WakeWordService.start(this)
+        refreshStatus()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != MIC) return
+        if (micGranted()) setWake(true) else {
+            Prefs.setWake(this, false)
+            toast("Swype needs the microphone to hear the wake name")
+            refreshStatus()
+        }
     }
 
     private fun remoteLabel(): String {
         val st = ControllerService.remoteState
         return when {
-            !Prefs.remote(this) -> "⚪  Off"
-            st == "connected" -> "🟢  Connected"
-            st == "connecting" -> "🟡  Connecting…"
-            st == "off" -> "⚪  Waiting for the controller"
-            else -> "🔴  " + st
+            !Prefs.remote(this) -> "Off"
+            st == "connected" -> "Connected · encrypted"
+            st == "connecting" -> "Connecting…"
+            st == "off" -> "Waiting for the controller"
+            else -> st.replaceFirstChar { it.uppercase() }
         }
     }
 
     private fun setRemote(on: Boolean) {
         Prefs.setRemote(this, on)
         ControllerService.instance?.refreshRemote()
-        setupBox.visibility = View.VISIBLE
         refreshStatus()
         refreshAgentInfo()
     }
@@ -330,13 +464,13 @@ class MainActivity : Activity() {
     private fun sharePairCode() {
         val text = "Swype pair code: " + Prefs.token(this) +
             (if (Prefs.relay(this) != Prefs.DEFAULT_RELAY) "\nRelay: " + Prefs.relay(this) else "")
-        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Send to Draven"))
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Send to " + bot()))
     }
 
     private fun copyCode() {
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("Swype pair code", Prefs.token(this)))
-        toast("📋 Pair code copied")
+        toast("Pair code copied")
     }
 
     private fun run() {
@@ -364,5 +498,5 @@ class MainActivity : Activity() {
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
-    companion object { private const val VOICE = 7 }
+    companion object { private const val VOICE = 7; private const val MIC = 8 }
 }

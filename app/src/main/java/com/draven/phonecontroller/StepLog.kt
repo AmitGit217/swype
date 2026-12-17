@@ -13,7 +13,11 @@ object StepLog {
     private val main = Handler(Looper.getMainLooper())
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
+    /** Also called (on the caller's thread) for every line; the live session forwards them to Draven. */
+    @Volatile var sink: ((String) -> Unit)? = null
+
     fun add(msg: String) {
+        try { sink?.invoke(msg) } catch (_: Exception) { }
         synchronized(lines) {
             lines.add(fmt.format(Date()) + "  " + msg)
             while (lines.size > 400) lines.removeAt(0)

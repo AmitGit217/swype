@@ -83,4 +83,52 @@ class RemoteTest {
         println("fake phone saw: " + seen)
         assertTrue("never got stop_task; saw " + seen, finished)
     }
+
+    /**
+     * Interop with tools/swype.py's live session, skipped unless SWYPE_INTEROP_CODE is set (run by
+     * tools/tests/interop_kotlin.py). The real RemoteLink plays the phone: it dials the direct WebSocket
+     * the bot offers, answers act with a new screen, and pushes typing events by itself.
+     */
+    @Test fun liveSessionInteropAsFakePhone() {
+        val code = System.getenv("SWYPE_INTEROP_CODE") ?: return
+        val relay = System.getenv("SWYPE_RELAY") ?: return
+        val done = java.util.concurrent.CountDownLatch(1)
+        val links = arrayOfNulls<RemoteLink>(1)
+        var lines = listOf("[0] clickable \"WhatsApp\"")
+        val link = RemoteLink(relay, code, { req ->
+            println("kotlin phone got " + req.tool + " bot_name=" + req.args.optString("bot_name"))
+            when (req.tool) {
+                "watch" -> {
+                    links[0]!!.connectDirect(req.args.optString("direct", "").ifBlank { null })
+                    JSONObject().put("watching", true).put("app", "com.sec.android.app.launcher").put("lines", org.json.JSONArray(lines))
+                }
+                "act" -> {
+                    lines = listOf("[0] button \"Search\"", "[1] field \"\"")
+                    Thread {
+                        Thread.sleep(200)
+                        for (t in listOf("Ho", "Hola", "Hola mamá")) {
+                            val d = ScreenDiff.diff("com.whatsapp", lines, "com.whatsapp", listOf(lines[0], "[1] field \"" + t + "\""))!!
+                            lines = listOf(lines[0], "[1] field \"" + t + "\"")
+                            links[0]!!.event("screen", d.put("typing", t))
+                            Thread.sleep(100)
+                        }
+                    }.start()
+                    JSONObject().put("ok", true).put("app", "com.whatsapp").put("lines", org.json.JSONArray(lines))
+                }
+                "unwatch" -> { done.countDown(); JSONObject().put("watching", false) }
+                else -> JSONObject().put("app", "Swype (Kotlin interop)").put("direct", links[0]!!.directUp)
+            }
+        }, { println("relay state: " + it) }, { println("direct link: " + it) })
+        links[0] = link
+        link.start()
+        val token = System.getenv("SWYPE_INTEROP_TOKEN")
+        if (token != null) {
+            val r = PairBootstrap.run(relay, token, 30_000)
+            println("kotlin pair result: " + (r?.let { "code_sha=" + RelayCrypto.hexSha(it.first).take(12) + " bot=" + it.second } ?: "none"))
+        }
+        val finished = done.await(90, java.util.concurrent.TimeUnit.SECONDS)
+        Thread.sleep(1500)
+        link.shutdown()
+        assertTrue("never got unwatch", finished)
+    }
 }

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Soft sky gradient, blue to lilac to peach -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item><shape><corners android:radius="32dp" />
+        <gradient android:angle="270" android:startColor="#C7D5F6" android:centerColor="#E3DDF2" android:endColor="#F7D9C6" /></shape></item>
+    <item><shape><corners android:radius="32dp" />
+        <gradient android:type="radial" android:gradientRadius="420dp" android:centerX="0.85" android:centerY="0.15" android:startColor="#55FFFFFF" android:endColor="#00FFFFFF" /></shape></item>
+</layer-list>

@@ -49,7 +49,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
 
     private fun confirm(question: String): Boolean {
         StepLog.add("⚠ Needs your OK: " + question)
-        val ok = svc.overlay.ask(question)
+        val ok = svc.confirmFromRemote(question)
         StepLog.add(if (ok) "✔ You confirmed" else "✖ Cancelled")
         if (!ok) result = "✖ Cancelled by you"
         return ok
@@ -108,8 +108,10 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         is Step.Back -> if (act.back()) null else "Back failed"
         is Step.Home -> if (act.home()) null else "Home failed"
         is Step.Open -> {
-            val name = act.openApp(s.app)
-            if (name != null) { StepLog.add("  opened " + name); null } else {
+            if (act.findApp(s.app) != null) {
+                val (err, front) = act.openAppVerified(s.app)
+                if (err == null) { StepLog.add("  opened " + s.app + " (in front: " + front + ")"); null } else err
+            } else {
                 val e = act.find(s.app)
                 when {
                     e == null -> "No app called \"" + s.app + "\""

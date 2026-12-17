@@ -32,25 +32,46 @@ class Overlay(private val svc: AccessibilityService) {
 
     private fun dp(v: Int) = (v * svc.resources.displayMetrics.density).toInt()
 
+    private fun pill(label: String, bg: Int, fg: Int, onClick: () -> Unit) = TextView(svc).apply {
+        text = label
+        textSize = 14f
+        setTextColor(fg)
+        gravity = Gravity.CENTER
+        try { typeface = svc.resources.getFont(R.font.inter_600) } catch (_: Exception) { }
+        setPadding(dp(16), dp(9), dp(16), dp(9))
+        background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(999).toFloat() }
+        setOnClickListener { onClick() }
+    }
+
+    /** A calm dark bar in the Freefall style: what it is doing, Stop, and the Confirm / Cancel gate. */
     private fun ensure() {
         if (root != null) return
         val r = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = GradientDrawable().apply { setColor(0xEE1E1E1E.toInt()); cornerRadius = dp(16).toFloat() }
+            setPadding(dp(16), dp(10), dp(10), dp(10))
+            background = GradientDrawable().apply { setColor(0xF20E1116.toInt()); cornerRadius = dp(22).toFloat() }
+            elevation = dp(8).toFloat()
         }
         val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val st = TextView(svc).apply { setTextColor(0xFFFFFFFF.toInt()); textSize = 13f; maxLines = 2; text = "▶" }
+        row.addView(View(svc).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFFFF8A4C.toInt()) } },
+            LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(10) })
+        val st = TextView(svc).apply {
+            setTextColor(0xFFF7F4EE.toInt()); textSize = 14f; maxLines = 2; text = "Working"
+            try { typeface = svc.resources.getFont(R.font.inter_500) } catch (_: Exception) { }
+        }
         row.addView(st, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(Button(svc).apply { text = "■ Stop"; setOnClickListener { onStop?.invoke() } })
+        row.addView(pill("Stop", 0x26FFFFFF, 0xFFFF9B9B.toInt()) { onStop?.invoke() })
         r.addView(row)
         val box = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        val at = TextView(svc).apply { setTextColor(0xFFFFD54F.toInt()); textSize = 15f; setPadding(0, dp(6), 0, dp(6)) }
+        val at = TextView(svc).apply {
+            setTextColor(0xFFF7F4EE.toInt()); textSize = 15f; setPadding(0, dp(12), dp(6), dp(10))
+            try { typeface = svc.resources.getFont(R.font.inter_600) } catch (_: Exception) { }
+        }
         box.addView(at)
         val btns = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL }
-        btns.addView(Button(svc).apply { text = "✖ Cancel"; setOnClickListener { answer(false) } },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        btns.addView(Button(svc).apply { text = "✔ Confirm"; setOnClickListener { answer(true) } },
+        btns.addView(pill("Cancel", 0x26FFFFFF, 0xFFF7F4EE.toInt()) { answer(false) },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        btns.addView(pill("Confirm", 0xFFFF8A4C.toInt(), 0xFF0E1116.toInt()) { answer(true) },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         box.addView(btns)
         r.addView(box)
@@ -59,7 +80,7 @@ class Overlay(private val svc: AccessibilityService) {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP; y = dp(40) }
+        ).apply { gravity = Gravity.TOP; y = dp(40); horizontalMargin = 0.03f }
         try { wm.addView(r, p) } catch (e: Exception) { StepLog.add("✗ Overlay failed: " + e.message); return }
         root = r; params = p; statusView = st; askBox = box; askText = at
     }
@@ -91,7 +112,7 @@ class Overlay(private val svc: AccessibilityService) {
         asking = true
         main.post {
             ensure()
-            askText?.text = "⚠ " + question
+            askText?.text = question
             askBox?.visibility = View.VISIBLE
             pending = { ok -> result = ok; latch.countDown() }
         }

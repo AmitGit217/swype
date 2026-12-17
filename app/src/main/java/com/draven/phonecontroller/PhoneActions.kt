@@ -166,8 +166,10 @@ class PhoneActions(private val svc: ControllerService) {
     fun back() = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
     fun home() = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
 
-    /** Launches an installed app by its name. Returns the matched name, or null. */
-    fun openApp(name: String): String? {
+    /** An installed app that matches a spoken name: its label, package and launcher activity. */
+    data class AppHit(val label: String, val pkg: String, val activity: String)
+
+    fun findApp(name: String): AppHit? {
         val pm = svc.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(launcher, 0).map { it to it.loadLabel(pm).toString() }
@@ -175,13 +177,85 @@ class PhoneActions(private val svc: ControllerService) {
         val hit = apps.firstOrNull { it.second.lowercase() == q }
             ?: apps.firstOrNull { it.second.lowercase().startsWith(q) }
             ?: apps.firstOrNull { it.second.lowercase().contains(q) }
+            ?: apps.firstOrNull { it.first.activityInfo.packageName.lowercase().contains(q.replace(" ", "")) }
             ?: return null
-        val ai = hit.first.activityInfo
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            .setClassName(ai.packageName, ai.name)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        return AppHit(hit.second, hit.first.activityInfo.packageName, hit.first.activityInfo.name)
+    }
+
+    /** Launches an installed app by its name without checking. Returns the matched name, or null. */
+    fun openApp(name: String): String? {
+        val hit = findApp(name) ?: return null
+        launch(hit)
+        return hit.label
+    }
+
+    private fun launch(hit: AppHit, viaPackage: Boolean = false) {
+        val i = if (viaPackage) svc.packageManager.getLaunchIntentForPackage(hit.pkg) ?: return
+        else Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setClassName(hit.pkg, hit.activity)
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         svc.startActivity(i)
-        return hit.second
+    }
+
+    /**
+     * Opens an app and checks that it really came to the front. Android can silently drop a launch that
+     * comes from the background (startActivity returns as if it worked), and the old code logged "opened"
+     * right after the call without looking. Now: launcher activity, check; package launch intent, check;
+     * then go home and tap the icon like a person would, check. Returns the result and the app in front.
+     */
+    fun openAppVerified(name: String, waitMs: Long = 2500): Pair<String?, String> {
+        val hit = findApp(name) ?: return Pair("No app called \"" + name + "\"", foregroundApp())
+        if (foregroundApp() == hit.pkg) return Pair(null, hit.pkg)
+        for (attempt in 0..2) {
+            try {
+                when (attempt) {
+                    0 -> launch(hit)
+                    1 -> launch(hit, viaPackage = true)
+                    else -> {
+                        home(); Thread.sleep(700)
+                        val icon = find(hit.label) ?: continue
+                        click(icon)
+                    }
+                }
+            } catch (e: Exception) { StepLog.add("  launch try " + (attempt + 1) + " failed: " + (e.message ?: "")) }
+            if (waitForeground(hit.pkg, waitMs)) return Pair(null, hit.pkg)
+            StepLog.add("  " + hit.label + " is not in front (front: " + foregroundApp() + "), trying another way")
+        }
+        return Pair(hit.label + " did not stay open; in front: " + foregroundApp(), foregroundApp())
+    }
+
+    fun waitForeground(pkg: String, ms: Long): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            if (foregroundApp() == pkg) {
+                Thread.sleep(400) // still there a moment later?
+                if (foregroundApp() == pkg) return true
+            }
+            Thread.sleep(120)
+        }
+        return false
+    }
+
+    /** Package of the app the user sees: the focused application window, not our overlay or the keyboard. */
+    fun foregroundApp(): String {
+        try {
+            val apps = svc.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            val w = apps.firstOrNull { it.isFocused } ?: apps.firstOrNull { it.isActive } ?: apps.maxByOrNull { it.layer }
+            w?.root?.packageName?.toString()?.let { return it }
+        } catch (_: Exception) { }
+        return svc.rootInActiveWindow?.packageName?.toString() ?: ""
+    }
+
+    fun longPress(x: Float, y: Float): Boolean {
+        val p = Path()
+        p.moveTo(x, y)
+        return gesture(GestureDescription.StrokeDescription(p, 0, 700))
+    }
+
+    /** Presses the keyboard's action key (Send / Search / Go) in the focused field. Android 11+. */
+    fun enter(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false
+        val f = focusedInput() ?: return false
+        return f.node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
     }
 
     fun readScreen(): String {

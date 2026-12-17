@@ -30,6 +30,7 @@ object RelayCrypto {
     fun commandTopic(code: String) = "swype-" + hex(sha256("swype-cmd:" + code.trim())).take(32)
     /** Topic the phone writes replies to. */
     fun replyTopic(code: String) = "swype-" + hex(sha256("swype-reply:" + code.trim())).take(32)
+    fun hexSha(s: String) = hex(sha256(s))
     private fun key(code: String) = SecretKeySpec(sha256("swype-key:" + code.trim()), "AES")
 
     fun seal(code: String, plain: String, iv: ByteArray = ByteArray(12).also { SecureRandom().nextBytes(it) }): String {

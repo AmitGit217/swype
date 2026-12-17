@@ -6,6 +6,12 @@
     <!-- One-tap "keep Swype awake" so remote control works with the screen off -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Optional "Draven" wake word: on-device only, off until the user turns it on -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Needed to find launchable apps by name ("open WhatsApp") on Android 11+ -->
     <queries>
         <intent>
@@ -15,15 +21,18 @@
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
+        <!-- The Grok Bot app, where Draven's chat lives (the wake word opens it) -->
+        <package android:name="ai.x.grok.bot" />
     </queries>
 
     <application
         android:allowBackup="false"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/Swype">
 
         <activity
             android:name=".MainActivity"
@@ -33,6 +42,13 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Pair link from your bot: swype://pair?c=...&b=... (one tap, nothing to type) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="swype" android:host="pair" />
             </intent-filter>
             <!-- Share text from any app or agent: it fills the task box, the user taps Run -->
             <intent-filter>
@@ -51,6 +67,11 @@
                 <action android:name="com.draven.phonecontroller.STOP" />
             </intent-filter>
         </receiver>
+
+        <service
+            android:name=".WakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <service
             android:name=".ControllerService"

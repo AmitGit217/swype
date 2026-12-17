@@ -1,6 +1,7 @@
 package com.draven.phonecontroller
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import org.json.JSONObject
 import android.os.Handler
@@ -16,6 +17,9 @@ class ControllerService : AccessibilityService() {
         @Volatile var remoteState: String = "off"
             private set
         @Volatile var onRemoteState: (() -> Unit)? = null
+        /** True while the direct live link to Draven is up. */
+        @Volatile var directUp = false
+            private set
     }
 
     lateinit var overlay: Overlay
@@ -26,6 +30,8 @@ class ControllerService : AccessibilityService() {
     private var remote: RemoteLink? = null
     private var remoteCode: String? = null
     private var remoteRelay: String? = null
+    lateinit var live: LiveSession
+        private set
     @Volatile var lastTask = ""
         private set
     @Volatile var lastResult = ""
@@ -38,6 +44,18 @@ class ControllerService : AccessibilityService() {
         overlay = Overlay(this)
         overlay.onStop = { stopTask() }
         instance = this
+        live = LiveSession(this) { remote }
+        StepLog.sink = { line -> live.log(line) }
+        // Hear typing and scrolling too (live view), even if the installed XML config is the old one.
+        try {
+            serviceInfo = serviceInfo.apply {
+                eventTypes = eventTypes or AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
+                    AccessibilityEvent.TYPE_VIEW_SCROLLED or AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                notificationTimeout = 50
+                flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            }
+        } catch (_: Exception) { }
         StepLog.add("✅ Controller is on")
         refreshServer()
         refreshRemote()
@@ -48,12 +66,16 @@ class ControllerService : AccessibilityService() {
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null && this::live.isInitialized) live.onAccessibilityEvent(event)
+    }
     override fun onInterrupt() { stopTask() }
 
     override fun onDestroy() {
         instance = null
+        StepLog.sink = null
         stopTask()
+        if (this::live.isInitialized) live.shutdown()
         server?.shutdown(); server = null
         remote?.shutdown(); remote = null; setRemoteState("off")
         if (this::overlay.isInitialized) overlay.hide()
@@ -81,6 +103,7 @@ class ControllerService : AccessibilityService() {
     @Synchronized
     fun onRunnerDone(r: Runner) {
         lastResult = r.result
+        live.urgent("task", JSONObject().put("task", lastTask).put("task_number", taskCount).put("result", r.result))
         if (runner === r) runner = null
         overlay.status(r.result)
         main.postDelayed({ if (runner == null) overlay.hide() }, 3500)
@@ -100,6 +123,7 @@ class ControllerService : AccessibilityService() {
         val code = Prefs.token(this)
         val relay = Prefs.relay(this)
         if (remote != null && (!want || code != remoteCode || relay != remoteRelay)) {
+            live.unwatch("remote control turned off")
             remote?.shutdown(); remote = null; remoteCode = null; remoteRelay = null
             setRemoteState("off")
             StepLog.add("🌐 Remote control off")
@@ -107,7 +131,7 @@ class ControllerService : AccessibilityService() {
         if (want && remote == null) {
             remoteCode = code
             remoteRelay = relay
-            remote = RemoteLink(relay, code, ::handleRemote, ::setRemoteState).also { it.start() }
+            remote = RemoteLink(relay, code, ::handleRemote, ::setRemoteState, { up -> directUp = up; live.onDirect(up); main.post { onRemoteState?.invoke() } }).also { it.start() }
             StepLog.add("🌐 Remote control on")
         }
     }
@@ -122,19 +146,26 @@ class ControllerService : AccessibilityService() {
     private fun handleRemote(req: RemoteProtocol.Request): JSONObject {
         if (!Prefs.remoteUsed(this)) {
             Prefs.setRemoteUsed(this, true)
-            StepLog.add("🌐 Draven connected")
+            StepLog.add("🌐 " + Prefs.botLabel(this).replaceFirstChar { it.uppercase() } + " connected")
             main.post { onRemoteState?.invoke() }
         }
         return remoteTool(req)
     }
 
-    private fun remoteTool(req: RemoteProtocol.Request): JSONObject = when (req.tool) {
+    private fun remoteTool(req: RemoteProtocol.Request): JSONObject {
+        learnBotName(req.args)
+        return remoteToolInner(req)
+    }
+
+    private fun remoteToolInner(req: RemoteProtocol.Request): JSONObject = when (req.tool) {
         "ping" -> JSONObject().put("app", "Swype").put("version", BuildConfig.VERSION_NAME).put("controller", true)
+            .put("tools", org.json.JSONArray(RemoteProtocol.TOOLS)).put("watching", live.watching())
+            .put("wake", wakeJson())
         "observe" -> {
             val act = PhoneActions(this)
             val els = act.snapshot()
-            StepLog.add("👁 Draven read the screen")
-            JSONObject().put("app", rootInActiveWindow?.packageName?.toString() ?: "").put("busy", isBusy())
+            StepLog.add("👁 " + Prefs.botLabel(this).replaceFirstChar { it.uppercase() } + " read the screen")
+            JSONObject().put("app", act.foregroundApp()).put("busy", isBusy())
                 .put("waiting_for_user_confirm", waitingForUser())
                 .put("elements", act.describeForModel(els))
                 .put("screen", act.readScreen())
@@ -142,14 +173,55 @@ class ControllerService : AccessibilityService() {
         "run_task" -> {
             val task = req.args.optString("task", "").trim()
             if (task.isBlank()) throw IllegalArgumentException("missing task")
-            val ok = runTask(task, "Draven · remote")
+            val ok = runTask(task, Prefs.botLabel(this) + " · remote")
             JSONObject().put("accepted", ok).put("task_number", taskCount).put("busy", isBusy())
                 .put("note", if (ok) "running; poll task_status" else "busy with another task")
         }
         "task_status" -> statusJson()
-        "stop_task" -> { stopTask(); JSONObject().put("stopped", true) }
+        "stop_task" -> { stopTask(); overlay.cancelPending(); JSONObject().put("stopped", true) }
+        "act" -> DirectActions(this).run(req.args)
+        "watch" -> live.watch(req.args.optInt("seconds", 300), req.args.optString("direct", "").ifBlank { null })
+            .also { main.post { onRemoteState?.invoke() } }
+        "set_wake_name" -> {
+            // The bot changes the name it answers to. The user's own override in Swype wins, and listening
+            // itself stays under the user's control (this never turns the microphone on).
+            val n = WakeMatcher.cleanName(req.args.optString("name", ""))
+            if (n.isBlank()) throw IllegalArgumentException("name is required")
+            Prefs.setBotName(this, n)
+            req.args.optString("chat_app", "").trim().takeIf { it.matches(Regex("[A-Za-z0-9_.]{3,100}")) }?.let { Prefs.setChatApp(this, it) }
+            StepLog.add("🤝 Wake name set by the bot: \"" + n + "\"")
+            if (Prefs.wakeNameOverride(this).isBlank()) WakeWordService.restartIfRunning(this)
+            main.post { onRemoteState?.invoke() }
+            wakeJson()
+        }
+        "unwatch" -> { live.unwatch(); main.post { onRemoteState?.invoke() }; JSONObject().put("watching", false) }
         else -> throw IllegalArgumentException("unknown tool")
     }
+
+    /** Asks the user Confirm / Cancel on the phone and tells a watching Draven right away (both ways). */
+    fun confirmFromRemote(question: String): Boolean {
+        live.urgent("confirm", JSONObject().put("question", question))
+        val ok = overlay.ask(question)
+        live.urgent("answer", JSONObject().put("question", question).put("confirmed", ok))
+        return ok
+    }
+
+    /** The wake word was heard: tell a watching Draven at once. */
+    fun onWake() { if (this::live.isInitialized) live.urgent("wake", JSONObject().put("name", Prefs.wakeName(this))) }
+
+    /** The paired bot tells the phone its name (the default wake name). */
+    private fun learnBotName(args: JSONObject) {
+        val n = WakeMatcher.cleanName(args.optString("bot_name", ""))
+        if (n.isBlank() || n == Prefs.botName(this)) return
+        Prefs.setBotName(this, n)
+        StepLog.add("🤝 Paired bot is called \"" + n + "\"")
+        if (Prefs.wakeNameOverride(this).isBlank()) WakeWordService.restartIfRunning(this)
+        main.post { onRemoteState?.invoke() }
+    }
+
+    private fun wakeJson() = JSONObject().put("on", WakeWordService.running).put("state", WakeWordService.state)
+        .put("name", Prefs.wakeName(this)).put("bot_name", Prefs.botName(this))
+        .put("user_override", Prefs.wakeNameOverride(this)).put("mode", WakeWordService.mode).put("chat_app", Prefs.chatApp(this))
 
     private fun waitingForUser() = isBusy() && this::overlay.isInitialized && overlay.asking
 

@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Swype remote: lets an agent on another computer control a phone running Swype.
+"""Swype remote: the link between a bot on a computer (e.g. Draven) and a phone running Swype.
 
-Freefall-style tools over a free relay (https://ntfy.sh by default). Both sides connect outward over
-HTTPS; the phone needs no open port. Every message is gzip + AES-256-GCM sealed with a key derived from
-the pair code shown in Swype, so the relay only sees random topic names and ciphertext.
+Live session, Freefall / Skydive style: the phone pushes screen changes as they happen (including text
+being typed, before it is sent), task results and Confirm / Cancel questions; the bot acts with direct
+commands (tap, type, scroll, back, home, open) and gets the new screen in the same reply.
 
-  swype.py pair                 read the pair code from stdin (never from argv) and save it, mode 600
-  swype.py ping | observe | status | stop
-  swype.py run "open WhatsApp" [--wait 60]
-  swype.py mcp                  MCP server on stdio: swype_observe, swype_run_task, swype_task_status,
-                                swype_stop_task, swype_ping
-  swype.py sim-phone [--seconds 120]   fake phone for testing the relay without a device
+Transport: a free relay (https://ntfy.sh by default) that both sides reach outward over HTTPS, plus an
+optional direct WebSocket (through a free Cloudflare quick tunnel when `cloudflared` is installed) that
+removes per-message setup and the relay's daily message limit. Every message on either path is gzip +
+AES-256-GCM sealed with a key derived from the pair code, so relays and tunnels only see ciphertext.
 
-Config: ~/.config/swype/pair.json  ({"code": "...", "relay": "https://ntfy.sh"}), or SWYPE_PAIR_CODE / SWYPE_RELAY.
-Needs: python3 and the 'cryptography' package.
+  swype.py pair-link [--bot Draven]   one-time link for the user to tap on the phone (no code to copy);
+                                      waits up to 10 min for the phone, then saves the pair code (mode 600)
+  swype.py pair                       manual fallback: read a pair code from stdin and save it
+  swype.py mcp                        MCP server on stdio, backed by the live session (see MCP_TOOLS)
+  swype.py session [--no-tunnel]      keep a live session open for the CLI commands below
+  swype.py screen | events [--wait N] | act tap 3 | act type "hola" [--into 7] | act open WhatsApp | ...
+  swype.py ping | observe | status | stop | run "open WhatsApp" [--wait 60] | wake-name Draven
+  swype.py sim-phone [--seconds 120]  fake phone for tests
+
+Config: ~/.config/swype/pair.json  ({"code": "...", "relay": "https://ntfy.sh", "bot": "Draven"}),
+or SWYPE_PAIR_CODE / SWYPE_RELAY / SWYPE_BOT_NAME. Needs python3, 'cryptography', and for the direct
+link 'websockets' (optional).
 """
-import argparse, base64, gzip, hashlib, json, os, sys, threading, time, urllib.request, uuid
+import argparse, asyncio, base64, gzip, hashlib, json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -98,6 +106,33 @@ def parse_pair_text(text):
     return code, relay.rstrip("/")
 
 
+def bot_name():
+    n = os.environ.get("SWYPE_BOT_NAME", "").strip()
+    if not n and os.path.exists(CONF):
+        try:
+            with open(CONF) as f:
+                n = json.load(f).get("bot", "")
+        except ValueError:
+            n = ""
+    return n
+
+
+def save_conf(code, relay, bot=None):
+    os.makedirs(os.path.dirname(CONF), mode=0o700, exist_ok=True)
+    old = {}
+    if os.path.exists(CONF):
+        try:
+            with open(CONF) as f:
+                old = json.load(f)
+        except ValueError:
+            old = {}
+    data = {"code": code, "relay": relay or DEFAULT_RELAY, "bot": bot if bot is not None else old.get("bot", "")}
+    fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.chmod(CONF, 0o600)
+
+
 def load_conf():
     code = os.environ.get("SWYPE_PAIR_CODE", "").strip()
     relay = os.environ.get("SWYPE_RELAY", "").strip()
@@ -151,8 +186,17 @@ def stream(relay, topic, since, on_plain, code, stop, timeout=90):
             time.sleep(2)
 
 
+def with_bot(args):
+    """Every request tells the phone the bot's name (its default wake name)."""
+    a = dict(args or {})
+    n = bot_name()
+    if n and "bot_name" not in a:
+        a["bot_name"] = n
+    return a
+
+
 def call(tool, args=None, timeout=30):
-    """Sends one tool call to the phone and waits for its reply."""
+    """Sends one tool call to the phone and waits for its reply (one-shot; the live session is faster)."""
     code, relay = load_conf()
     req_id = uuid.uuid4().hex[:16]
     got, stop = {}, threading.Event()
@@ -166,90 +210,715 @@ def call(tool, args=None, timeout=30):
             got["reply"] = j
             stop.set()
 
+    # No warm-up sleep: the relay caches messages and `since` replays anything that arrives before the
+    # stream is open, so the command can go out at once.
     since = str(int(time.time()) - 2)
-    t = threading.Thread(target=stream, args=(relay, reply_topic(code), since, on_plain, code, stop), daemon=True)
-    t.start()
-    time.sleep(0.8)  # let the reply stream open before the command goes out
+    threading.Thread(target=stream, args=(relay, reply_topic(code), since, on_plain, code, stop), daemon=True).start()
     send_sealed(relay, command_topic(code), code,
-                json.dumps({"id": req_id, "ts": int(time.time() * 1000), "tool": tool, "args": args or {}}))
+                json.dumps({"id": req_id, "ts": int(time.time() * 1000), "tool": tool, "args": with_bot(args)}))
     if not stop.wait(timeout):
         stop.set()
         return {"id": req_id, "ok": False, "error": "no reply from the phone in %ds (is Swype's remote control on and the phone online?)" % timeout}
     return got["reply"]
 
 
-def run_and_wait(task, wait):
-    r = call("run_task", {"task": task})
+def run_and_wait(task, wait, caller=None):
+    caller = caller or call
+    r = caller("run_task", {"task": task})
     if not r.get("ok") or not r["result"].get("accepted") or wait <= 0:
         return r
     end = time.time() + wait
     while time.time() < end:
         time.sleep(5)  # gentle on the free relay's daily message limit
-        s = call("task_status")
+        s = caller("task_status")
         if s.get("ok") and not s["result"].get("busy"):
             return s
         if s.get("ok") and s["result"].get("waiting_for_user_confirm"):
             return s
-    return call("task_status")
+    return caller("task_status")
 
 
-# ---------- simulated phone (for testing the relay path without a device) ----------
+# ---------- one-time pair link (no pair code in the chat) ----------
 
-def sim_phone(seconds):
-    code, relay = load_conf()
-    state = {"busy": False, "n": 0, "task": "", "result": ""}
-    seen, stop = set(), threading.Event()
+def pair_topic(token):
+    return "swype-pair-" + hashlib.sha256(("swype-pair:" + token).encode()).hexdigest()[:32]
 
-    def handle(text):
+
+def derive_pair_code(private_key, their_pub_b64, token):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import load_der_public_key
+    shared = private_key.exchange(ec.ECDH(), load_der_public_key(base64.b64decode(their_pub_b64)))
+    return hashlib.sha256(b"swype-pair-code:" + shared + token.encode()).hexdigest()[:32]
+
+
+def pub_b64(private_key):
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    return base64.b64encode(private_key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).decode()
+
+
+def make_pair_link(bot="", relay=""):
+    token = os.urandom(16).hex()
+    q = {"t": token}
+    if bot:
+        q["b"] = bot
+    if relay and relay.rstrip("/") != DEFAULT_RELAY:
+        q["r"] = relay.rstrip("/")
+    return token, "swype://pair?" + urllib.parse.urlencode(q)
+
+
+def await_pairing(token, bot="", relay="", wait=600, save=True):
+    """Bot side: waits for the phone's key on the token's topic, answers, derives and saves the pair code.
+    Returns the code, or None after `wait` seconds. The token is useless after this."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    relay = (relay or os.environ.get("SWYPE_RELAY") or DEFAULT_RELAY).rstrip("/")
+    key = ec.generate_private_key(ec.SECP256R1())
+    got, stop = {}, threading.Event()
+    since = str(int(time.time()) - 5)
+
+    def on_event(line_obj):
+        plain = open_sealed(token, line_obj.get("message", ""))
+        if not plain:
+            return
+        try:
+            j = json.loads(plain)
+        except ValueError:
+            return
+        if j.get("type") != "pair_hello" or "pub" not in j or got:
+            return
+        got["code"] = derive_pair_code(key, j["pub"], token)
+        post(relay, pair_topic(token), seal(token, json.dumps({"type": "pair_ok", "pub": pub_b64(key), "to": j["pub"], "bot": bot})))
+        stop.set()
+
+    def reader():
+        while not stop.is_set():
+            try:
+                req = urllib.request.Request("%s/%s/json?since=%s" % (relay, pair_topic(token), since), headers={"User-Agent": "swype-agent"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    for line in r:
+                        if stop.is_set():
+                            return
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if ev.get("event") == "message":
+                            on_event(ev)
+            except Exception:
+                time.sleep(2)
+
+    threading.Thread(target=reader, daemon=True).start()
+    stop.wait(wait)
+    stop.set()
+    if got.get("code") and save:
+        save_conf(got["code"], relay, bot or bot_name())
+    return got.get("code")
+
+
+# ---------- live session ----------
+
+class ScreenMirror:
+    """The phone's screen as last pushed: full payloads replace it, deltas patch it (mirrors ScreenDiff.apply)."""
+
+    def __init__(self):
+        self.app, self.lines, self.typing, self.updated = "", [], None, 0.0
+
+    def apply(self, ev):
+        mode = ev.get("mode")
+        if mode == "full" or "lines" in ev:
+            self.lines = list(ev.get("lines", []))
+        elif mode == "delta":
+            n = int(ev["len"])
+            out = (self.lines + [""] * n)[:n]
+            for k, v in ev.get("changed", {}).items():
+                if 0 <= int(k) < n:
+                    out[int(k)] = v
+            self.lines = out
+        if ev.get("app"):
+            self.app = ev["app"]
+        if "typing" in ev:
+            self.typing = ev["typing"]
+        self.updated = time.time()
+
+    def as_dict(self):
+        return {"app": self.app, "lines": self.lines, "typing": self.typing,
+                "age_seconds": round(time.time() - self.updated, 1) if self.updated else None}
+
+
+def find_cloudflared():
+    return os.environ.get("SWYPE_CLOUDFLARED") or shutil.which("cloudflared") or ""
+
+
+class Live:
+    """One live session with the phone: replies, pushed events and a mirrored screen.
+
+    Requests go over the direct WebSocket when the phone is connected to it, else over the relay.
+    Watching is a lease the phone ends by itself; this keeps renewing it while the session is open.
+    """
+
+    def __init__(self, tunnel=True, port=0, lease=600, renew=240):
+        self.code, self.relay = load_conf()
+        self.waiters, self.events, self.cond = {}, [], threading.Condition()
+        self.mirror, self.seq = ScreenMirror(), 0
+        self.ws, self.loop, self.direct_url, self.tunnel_proc = None, None, "", None
+        self.want_tunnel, self.port, self.lease, self.renew = tunnel, port, lease, renew
+        self.stop_ev, self.watching = threading.Event(), False
+        self.started = False
+
+    # --- lifecycle ---
+    def start(self):
+        if self.started:
+            return self
+        self.started = True
+        since = str(int(time.time()) - 2)
+        threading.Thread(target=stream, args=(self.relay, reply_topic(self.code), since, self._on_plain, self.code, self.stop_ev),
+                         daemon=True).start()
+        self._start_direct()
+        return self
+
+    def close(self):
+        if self.watching:
+            try:
+                self.request("unwatch", timeout=5)
+            except Exception:
+                pass
+        self.stop_ev.set()
+        if self.tunnel_proc:
+            self.tunnel_proc.terminate()
+
+    def _start_direct(self):
+        try:
+            from websockets.asyncio.server import serve  # noqa: F401
+        except Exception:
+            return  # no websockets package: relay only
+        ready = threading.Event()
+
+        def run():
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(self._serve(ready))
+
+        threading.Thread(target=run, daemon=True).start()
+        ready.wait(20)
+        if not self.port:
+            return
+        local = "ws://127.0.0.1:%d" % self.port
+        self.direct_url = os.environ.get("SWYPE_DIRECT_URL", "")
+        cf = find_cloudflared() if self.want_tunnel else ""
+        if not self.direct_url and cf:
+            self.direct_url = self._tunnel(cf)
+        if not self.direct_url and os.environ.get("SWYPE_DIRECT_LOCAL") == "1":
+            self.direct_url = local  # tests, or a phone on the same machine (adb reverse)
+
+    async def _serve(self, ready):
+        from websockets.asyncio.server import serve
+        async with serve(self._ws_handler, "127.0.0.1", self.port, max_size=8 * 1024 * 1024) as srv:
+            self.port = srv.sockets[0].getsockname()[1]
+            ready.set()
+            await asyncio.Future()
+
+    async def _ws_handler(self, ws):
+        try:
+            first = await asyncio.wait_for(ws.recv(), 10)
+            plain = open_sealed(self.code, first)
+            if not plain or json.loads(plain).get("type") != "hello":
+                await ws.close(1008, "not paired")
+                return
+            self.ws = ws
+            self._event({"type": "event", "kind": "direct", "up": True, "ts": int(time.time() * 1000)})
+            async for msg in ws:
+                p = open_sealed(self.code, msg)
+                if p:
+                    self._on_plain(p)
+        except Exception:
+            pass
+        finally:
+            if self.ws is ws:
+                self.ws = None
+                self._event({"type": "event", "kind": "direct", "up": False, "ts": int(time.time() * 1000)})
+
+    def _tunnel(self, cf):
+        try:
+            self.tunnel_proc = subprocess.Popen([cf, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:%d" % self.port],
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        except OSError:
+            return ""
+        # Offer the URL only once the tunnel is really registered with Cloudflare's edge (some networks
+        # block it; then everything simply stays on the relay).
+        end, url, registered = time.time() + 30, "", False
+        while time.time() < end and not (url and registered):
+            line = self.tunnel_proc.stderr.readline()
+            if not line:
+                break
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+            if m and "api.trycloudflare.com" not in m.group(0):
+                url = "wss://" + m.group(0)[len("https://"):]
+            if "Registered tunnel connection" in line:
+                registered = True
+        if not (url and registered):
+            self.tunnel_proc.terminate()
+            self.tunnel_proc = None
+            return ""
+        if url:
+            threading.Thread(target=lambda: [None for _ in self.tunnel_proc.stderr], daemon=True).start()  # drain
+            time.sleep(2)  # let the edge route the new hostname
+        return url
+
+    # --- messages ---
+    def _on_plain(self, text):
         try:
             j = json.loads(text)
         except ValueError:
             return
-        rid, tool = j.get("id"), j.get("tool")
-        if not rid or rid in seen:
+        if j.get("type") == "event":
+            self._event(j)
             return
-        seen.add(rid)
-        if abs(time.time() * 1000 - j.get("ts", 0)) > 300000:
-            out = {"id": rid, "ok": False, "error": "stale or future command"}
-        elif tool == "ping":
-            out = {"id": rid, "ok": True, "result": {"app": "Swype (simulated)", "controller": True}}
-        elif tool == "observe":
-            out = {"id": rid, "ok": True, "result": {"app": "com.whatsapp", "busy": state["busy"],
-                                                      "screen": "[0] button \"Search\"\n[1] text \"Chats\"\n" + "[2] text \"filler\"\n" * 400}}
-        elif tool == "run_task":
-            state.update(n=state["n"] + 1, task=j["args"].get("task", ""), result="✓ Done")
-            out = {"id": rid, "ok": True, "result": {"accepted": True, "task_number": state["n"]}}
-        elif tool == "task_status":
-            out = {"id": rid, "ok": True, "result": {"busy": False, "task_number": state["n"], "task": state["task"],
-                                                      "result": state["result"], "waiting_for_user_confirm": False}}
-        elif tool == "stop_task":
-            out = {"id": rid, "ok": True, "result": {"stopped": True}}
+        rid = j.get("id")
+        with self.cond:
+            if rid in self.waiters and self.waiters[rid] is None:
+                self.waiters[rid] = j
+                self.cond.notify_all()
+
+    def _event(self, ev):
+        with self.cond:
+            if ev.get("kind") == "screen":
+                self.mirror.apply(ev)
+            self.seq += 1
+            ev["n"] = self.seq
+            self.events.append(ev)
+            del self.events[:-500]
+            self.cond.notify_all()
+
+    def _send(self, plain):
+        sealed = seal(self.code, plain)
+        ws, loop = self.ws, self.loop
+        if ws is not None and loop is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(ws.send(sealed), loop).result(5)
+                return "direct"
+            except Exception:
+                pass
+        for f in frames(uuid.uuid4().hex[:12], sealed):
+            post(self.relay, command_topic(self.code), f)
+        return "relay"
+
+    def request(self, tool, args=None, timeout=30):
+        self.start()
+        rid = uuid.uuid4().hex[:16]
+        with self.cond:
+            self.waiters[rid] = None
+        via = self._send(json.dumps({"id": rid, "ts": int(time.time() * 1000), "tool": tool, "args": with_bot(args)}))
+        end = time.time() + timeout
+        with self.cond:
+            while self.waiters[rid] is None and time.time() < end:
+                self.cond.wait(end - time.time())
+            r = self.waiters.pop(rid)
+        if r is None:
+            return {"id": rid, "ok": False, "error": "no reply from the phone in %ds (is Swype's remote control on and the phone online?)" % timeout}
+        r["via"] = via
+        if tool in ("watch", "act") and r.get("ok") and "lines" in r.get("result", {}):
+            with self.cond:
+                self.mirror.apply(dict(r["result"], mode="full"))
+        return r
+
+    # --- watching ---
+    def watch(self, seconds=None):
+        r = self.request("watch", {"seconds": seconds or self.lease, "direct": self.direct_url})
+        if r.get("ok") and not self.watching:
+            self.watching = True
+            threading.Thread(target=self._renew_loop, daemon=True).start()
+        if r.get("ok"):
+            # The phone dials the direct link after it replies; give it a moment so the caller sees it.
+            if self.direct_url:
+                end = time.time() + 6
+                while self.ws is None and time.time() < end:
+                    time.sleep(0.1)
+            r["result"]["direct"] = self.ws is not None
+        return r
+
+    def _renew_loop(self):
+        while self.watching and not self.stop_ev.wait(self.renew):
+            self.request("watch", {"seconds": self.lease, "direct": self.direct_url}, timeout=20)
+
+    def unwatch(self):
+        self.watching = False
+        return self.request("unwatch")
+
+    def wait_events(self, after=0, wait=0.0, kinds=None):
+        end = time.time() + max(0.0, wait)
+        with self.cond:
+            while True:
+                out = [e for e in self.events if e["n"] > after and (not kinds or e.get("kind") in kinds)]
+                if out or time.time() >= end:
+                    return {"events": out, "last": self.seq}
+                self.cond.wait(end - time.time())
+
+    def status(self):
+        return {"watching": self.watching, "direct": self.ws is not None, "direct_url_offered": bool(self.direct_url),
+                "screen_age_seconds": self.mirror.as_dict()["age_seconds"], "events": self.seq}
+
+
+# ---------- session daemon (for the CLI; the MCP server hosts its own Live) ----------
+
+def sock_path():
+    return os.environ.get("SWYPE_SESSION_SOCK") or os.path.join(os.path.dirname(CONF), "session.sock")
+
+
+def serve_session(tunnel=True):
+    live = Live(tunnel=tunnel).start()
+    w = live.watch()
+    print(json.dumps({"session": "open", "watch_ok": w.get("ok"), **live.status()}), flush=True)
+    path = sock_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    if os.path.exists(path):
+        os.unlink(path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    os.chmod(path, 0o600)
+    srv.listen(8)
+
+    def handle(conn):
+        with conn:
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            try:
+                out = dispatch(live, json.loads(data or b"{}"))
+            except Exception as e:
+                out = {"ok": False, "error": "%s: %s" % (e.__class__.__name__, e)}
+            conn.sendall((json.dumps(out, ensure_ascii=False) + "\n").encode())
+
+    try:
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        live.close()
+        srv.close()
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def dispatch(live, m):
+    op = m.get("op")
+    if op == "call":
+        tool = m.get("tool")
+        if tool == "watch":
+            return live.watch(m.get("args", {}).get("seconds"))
+        if tool == "unwatch":
+            return live.unwatch()
+        return live.request(tool, m.get("args") or {}, timeout=m.get("timeout", 30))
+    if op == "screen":
+        return {"ok": True, "result": dict(live.mirror.as_dict(), **live.status())}
+    if op == "events":
+        return {"ok": True, "result": live.wait_events(m.get("after", 0), min(float(m.get("wait", 0)), 120), m.get("kinds"))}
+    if op == "status":
+        return {"ok": True, "result": live.status()}
+    return {"ok": False, "error": "unknown op"}
+
+
+def session_call(m, timeout=150):
+    """Talks to a running `swype.py session`; returns None when there is none."""
+    path = sock_path()
+    if not os.path.exists(path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+    except OSError:
+        return None
+    with s:
+        s.sendall((json.dumps(m) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data)
+
+
+def smart_call(tool, args=None, timeout=30):
+    """Uses the live session when one is running (fast), else a one-shot call."""
+    r = session_call({"op": "call", "tool": tool, "args": args or {}, "timeout": timeout}, timeout=timeout + 10)
+    return r if r is not None else call(tool, args, timeout)
+
+
+def parse_act(words, into=None, submit=False):
+    """CLI shorthand: tap 3 | tap "Search" | tap 540 1200 | type "hola" | scroll up | back | home | open WhatsApp | enter | wait 500"""
+    if not words:
+        raise SystemExit("act needs an action")
+    a, rest = words[0].lower(), words[1:]
+    spec = {"action": a}
+    if a in ("tap", "long_press"):
+        if len(rest) == 2 and all(x.replace(".", "").isdigit() for x in rest):
+            spec.update(x=float(rest[0]), y=float(rest[1]))
+        elif len(rest) == 1 and rest[0].isdigit():
+            spec["index"] = int(rest[0])
         else:
-            out = {"id": rid, "ok": False, "error": "unknown tool"}
-        print("sim-phone handled", tool, flush=True)
-        send_sealed(relay, reply_topic(code), code, json.dumps(out))
+            spec["label"] = " ".join(rest)
+    elif a == "type":
+        spec["text"] = " ".join(rest)
+        if into is not None:
+            if str(into).isdigit():
+                spec["index"] = int(into)
+            else:
+                spec["label"] = into
+        if submit:
+            spec["submit"] = True
+    elif a == "scroll":
+        spec["direction"] = (rest or ["down"])[0]
+    elif a == "open":
+        spec["app"] = " ".join(rest)
+    elif a == "wait":
+        spec["ms"] = int((rest or ["800"])[0])
+    return spec
+
+
+# ---------- simulated phone (for testing without a device) ----------
+
+def sim_phone(seconds):
+    code, relay = load_conf()
+    state = {"busy": False, "n": 0, "task": "", "result": "", "wake": "", "app": "com.sec.android.app.launcher",
+             "lines": ['[0] clickable "WhatsApp"', '[1] clickable "Chrome"'], "watch_until": 0, "seq": 0, "ws": None}
+    seen, stop, lock = set(), threading.Event(), threading.Lock()
+
+    def out(plain):
+        ws = state["ws"]
+        if ws is not None:
+            try:
+                ws.send(seal(code, plain))
+                return
+            except Exception:
+                state["ws"] = None
+        send_sealed(relay, reply_topic(code), code, plain)
+
+    def event(kind, data):
+        if time.time() > state["watch_until"]:
+            return
+        state["seq"] += 1
+        out(json.dumps(dict(data, type="event", kind=kind, seq=state["seq"], ts=int(time.time() * 1000))))
+
+    def dial(url):
+        from websockets.sync.client import connect
+
+        def run():
+            try:
+                with connect(url) as ws:
+                    ws.send(seal(code, json.dumps({"type": "hello", "ts": int(time.time() * 1000)})))
+                    state["ws"] = ws
+                    for msg in ws:
+                        p = open_sealed(code, msg)
+                        if p:
+                            handle(p)
+            except Exception:
+                pass
+            state["ws"] = None
+        threading.Thread(target=run, daemon=True).start()
+
+    def act(a):
+        if a["action"] == "open":
+            state["app"] = "com.whatsapp" if "whats" in a.get("app", "").lower() else a.get("app", "")
+            state["lines"] = ['[0] button "Search"', '[1] clickable "Mamá"', '[2] field "Message"']
+        elif a["action"] == "type":
+            old = list(state["lines"])
+            for i, t in enumerate(a.get("text", "")):
+                if i % 3 == 2 or i == len(a["text"]) - 1:  # pushes the draft while it is being typed
+                    state["lines"][2] = '[2] field "%s"' % a["text"][:i + 1]
+                    event("screen", {"mode": "delta", "app": state["app"], "len": len(state["lines"]),
+                                     "changed": {"2": state["lines"][2]}, "typing": a["text"][:i + 1]})
+            del old
+        elif a["action"] == "tap" and "send" in (a.get("label") or "").lower():
+            event("confirm", {"question": 'Tap "Send"? It looks like a send action.'})
+            return "cancelled by you"
+        elif a["action"] == "home":
+            state["app"], state["lines"] = "com.sec.android.app.launcher", ['[0] clickable "WhatsApp"', '[1] clickable "Chrome"']
+        return None
+
+    def handle(text):
+        with lock:
+            try:
+                j = json.loads(text)
+            except ValueError:
+                return
+            if j.get("type"):
+                return
+            rid, tool, args = j.get("id"), j.get("tool"), j.get("args") or {}
+            if not rid or rid in seen:
+                return
+            seen.add(rid)
+            if args.get("bot_name"):
+                state["wake"] = state["wake"] or args["bot_name"].lower()
+            res = None
+            if abs(time.time() * 1000 - j.get("ts", 0)) > 300000:
+                o = {"id": rid, "ok": False, "error": "stale or future command"}
+            elif tool == "ping":
+                res = {"app": "Swype (simulated)", "controller": True, "wake": {"name": state["wake"]}}
+            elif tool == "observe":
+                res = {"app": state["app"], "busy": state["busy"],
+                       "screen": "[0] button \"Search\"\n[1] text \"Chats\"\n" + "[2] text \"filler\"\n" * 400}
+            elif tool == "watch":
+                state["watch_until"] = time.time() + int(args.get("seconds", 300))
+                if args.get("direct") and state["ws"] is None:
+                    dial(args["direct"])
+                res = {"watching": True, "app": state["app"], "lines": state["lines"], "direct": False}
+            elif tool == "unwatch":
+                state["watch_until"] = 0
+                res = {"watching": False}
+            elif tool == "act":
+                acts = args.get("actions") or [args]
+                err = None
+                for a in acts:
+                    err = act(a)
+                    if err:
+                        break
+                res = {"ok": err is None, "app": state["app"], "lines": state["lines"]}
+                if err:
+                    res["error"] = err
+            elif tool == "set_wake_name":
+                state["wake"] = args.get("name", "").lower()
+                res = {"name": state["wake"]}
+            elif tool == "run_task":
+                state.update(n=state["n"] + 1, task=args.get("task", ""), result="✓ Done")
+                res = {"accepted": True, "task_number": state["n"]}
+                threading.Timer(0.3, lambda: event("task", {"task": state["task"], "result": "✓ Done"})).start()
+            elif tool == "task_status":
+                res = {"busy": False, "task_number": state["n"], "task": state["task"], "result": state["result"], "waiting_for_user_confirm": False}
+            elif tool == "stop_task":
+                res = {"stopped": True}
+            else:
+                o = {"id": rid, "ok": False, "error": "unknown tool"}
+            if res is not None:
+                o = {"id": rid, "ok": True, "result": res}
+            print("sim-phone handled", tool, flush=True)
+        out(json.dumps(o))
 
     threading.Timer(seconds, stop.set).start()
     print("sim-phone listening", flush=True)
     stream(relay, command_topic(code), str(int(time.time()) - 5), handle, code, stop, timeout=10)
 
 
-# ---------- MCP server (stdio, JSON-RPC 2.0), Freefall-style tool shape ----------
+def sim_pair_phone(token, relay):
+    """Test helper: the phone side of a one-time pair link (mirrors Kotlin PairBootstrap.run)."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key = ec.generate_private_key(ec.SECP256R1())
+    me = pub_b64(key)
+    got = {}
+    since = str(int(time.time()) - 5)
+    post(relay, pair_topic(token), seal(token, json.dumps({"type": "pair_hello", "pub": me, "ts": int(time.time() * 1000)})))
+    end = time.time() + 30
+    while time.time() < end and not got:
+        try:
+            req = urllib.request.Request("%s/%s/json?since=%s" % (relay, pair_topic(token), since), headers={"User-Agent": "swype-agent"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                for line in r:
+                    ev = json.loads(line)
+                    if ev.get("event") != "message":
+                        continue
+                    p = open_sealed(token, ev.get("message", ""))
+                    if not p:
+                        continue
+                    j = json.loads(p)
+                    if j.get("type") == "pair_ok" and j.get("to") == me:
+                        got["code"] = derive_pair_code(key, j["pub"], token)
+                        got["bot"] = j.get("bot", "")
+                        break
+        except Exception:
+            time.sleep(0.5)
+    return got
+
+
+# ---------- MCP server (stdio, JSON-RPC 2.0) backed by the live session ----------
 
 MCP_TOOLS = [
-    {"name": "swype_observe", "description": "Read the phone's current screen: foreground app and the numbered list of visible elements.",
+    {"name": "swype_watch", "description": "Start (or renew) the live session: the phone pushes every screen change, text as it is typed, task results and Confirm/Cancel questions. Returns the current screen. Call this first.",
+     "inputSchema": {"type": "object", "properties": {"seconds": {"type": "integer", "default": 300}}}},
+    {"name": "swype_screen", "description": "The phone's current screen as last pushed by the phone (instant, no round trip while watching): foreground app, numbered elements, text being typed.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "swype_run_task", "description": "Start a task on the phone, e.g. 'open WhatsApp, tap Search, type \"Mom\"'. Risky steps (send, delete, pay, purchase, password) wait for the user to tap Confirm on the phone.",
+    {"name": "swype_act", "description": "Act on the phone now and get the new screen back. One action or {actions:[...]} (max 10). Actions: tap {index|label|x,y}, long_press, type {text, index|label, submit}, scroll {direction: up|down}, back, home, open {app}, enter, wait {ms}. Send/delete/pay/password steps wait for the user's Confirm on the phone.",
+     "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}, "index": {"type": "integer"}, "label": {"type": "string"},
+                                                       "text": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "app": {"type": "string"},
+                                                       "direction": {"type": "string"}, "ms": {"type": "integer"}, "submit": {"type": "boolean"},
+                                                       "actions": {"type": "array", "items": {"type": "object"}}}}},
+    {"name": "swype_wait_event", "description": "Wait for events the phone pushes by itself (screen, confirm, answer, task, wake, bye). Returns events after `after` (use the returned `last` next time).",
+     "inputSchema": {"type": "object", "properties": {"after": {"type": "integer", "default": 0}, "wait_seconds": {"type": "number", "default": 20},
+                                                       "kinds": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "swype_unwatch", "description": "End the live session.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_observe", "description": "Read the phone's screen with a fresh round trip: foreground app and the numbered list of visible elements.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_run_task", "description": "Start a multi-step task on the phone's own planner, e.g. 'open WhatsApp, tap Search, type \"Mom\"'. Risky steps wait for the user's Confirm on the phone.",
      "inputSchema": {"type": "object", "properties": {"task": {"type": "string"}, "wait_seconds": {"type": "integer", "default": 0}}, "required": ["task"]}},
     {"name": "swype_task_status", "description": "Status of the current or last task: busy, result, waiting_for_user_confirm, recent log.",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "swype_stop_task", "description": "Stop the running task.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_stop_task", "description": "Stop the running task or action.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_set_wake_name", "description": "Set the name the phone listens for (your bot's name). Only matters if the user turned listening on in Swype; it never turns the microphone on.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"name": "swype_pair_link", "description": "Make a one-time link for the user to tap on their phone to connect Swype (no code to copy; the pair code never appears in the chat). Send the link to the user privately. Pairing finishes in the background within 10 minutes.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "swype_ping", "description": "Check that the phone is online and Swype's remote control is on.",
      "inputSchema": {"type": "object", "properties": {}}},
 ]
 
 
-def mcp():
+def mcp(tunnel=True):
+    live = {"obj": None}
+
+    def L():
+        if live["obj"] is None:
+            live["obj"] = Live(tunnel=tunnel).start()
+        return live["obj"]
+
+    def tool(name, a):
+        if name == "swype_pair_link":
+            _, relay = (load_conf() if (os.environ.get("SWYPE_PAIR_CODE") or os.path.exists(CONF)) else ("", DEFAULT_RELAY))
+            token, link = make_pair_link(bot_name(), os.environ.get("SWYPE_RELAY", "") or relay)
+
+            def finish():
+                if await_pairing(token, bot_name(), os.environ.get("SWYPE_RELAY", "") or relay) and live["obj"]:
+                    live["obj"].close()
+                    live["obj"] = None
+            threading.Thread(target=finish, daemon=True).start()
+            return {"ok": True, "result": {"link": link, "expires_in_seconds": 600,
+                                            "say": "Tap this on your phone to connect Swype: " + link}}
+        if name == "swype_watch":
+            return L().watch(a.get("seconds"))
+        if name == "swype_screen":
+            lv = L()
+            if not lv.watching:
+                w = lv.watch()
+                if not w.get("ok"):
+                    return w
+            return {"ok": True, "result": dict(lv.mirror.as_dict(), **lv.status())}
+        if name == "swype_act":
+            args = {k: v for k, v in a.items() if v is not None}
+            return L().request("act", args, timeout=150)
+        if name == "swype_wait_event":
+            return {"ok": True, "result": L().wait_events(int(a.get("after") or 0), min(float(a.get("wait_seconds") or 20), 120), a.get("kinds"))}
+        if name == "swype_unwatch":
+            return L().unwatch()
+        if name == "swype_observe":
+            return L().request("observe")
+        if name == "swype_run_task":
+            if not str(a.get("task", "")).strip():
+                return {"ok": False, "error": "task is required"}
+            return run_and_wait(str(a["task"]), min(int(a.get("wait_seconds") or 0), 300), caller=L().request)
+        if name == "swype_task_status":
+            return L().request("task_status")
+        if name == "swype_stop_task":
+            return L().request("stop_task")
+        if name == "swype_set_wake_name":
+            if not str(a.get("name", "")).strip():
+                return {"ok": False, "error": "name is required"}
+            return L().request("set_wake_name", {"name": a["name"]})
+        if name == "swype_ping":
+            return L().request("ping")
+        return {"ok": False, "error": "unknown tool"}
+
     for line in sys.stdin:
         try:
             msg = json.loads(line)
@@ -260,28 +929,13 @@ def mcp():
             continue
         if method == "initialize":
             res = {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                   "capabilities": {"tools": {}}, "serverInfo": {"name": "swype", "version": "0.2.0"}}
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "swype", "version": "0.3.0"}}
         elif method == "tools/list":
             res = {"tools": MCP_TOOLS}
         elif method == "tools/call":
             p = msg.get("params", {})
-            name, a = p.get("name"), p.get("arguments") or {}
             try:
-                if name == "swype_observe":
-                    r = call("observe")
-                elif name == "swype_run_task":
-                    if not str(a.get("task", "")).strip():
-                        r = {"ok": False, "error": "task is required"}
-                    else:
-                        r = run_and_wait(str(a["task"]), min(int(a.get("wait_seconds") or 0), 300))
-                elif name == "swype_task_status":
-                    r = call("task_status")
-                elif name == "swype_stop_task":
-                    r = call("stop_task")
-                elif name == "swype_ping":
-                    r = call("ping")
-                else:
-                    r = {"ok": False, "error": "unknown tool"}
+                r = tool(p.get("name"), p.get("arguments") or {})
             except SystemExit as e:
                 r = {"ok": False, "error": str(e)}
             except Exception as e:
@@ -295,15 +949,23 @@ def mcp():
             continue
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}, ensure_ascii=False) + "\n")
         sys.stdout.flush()
+    if live["obj"]:
+        live["obj"].close()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["pair", "ping", "observe", "run", "status", "stop", "mcp", "sim-phone"])
-    ap.add_argument("task", nargs="?")
-    ap.add_argument("--wait", type=int, default=0)
+    ap.add_argument("cmd", choices=["pair", "pair-link", "ping", "observe", "run", "status", "stop", "mcp", "session",
+                                    "screen", "events", "act", "watch", "unwatch", "wake-name", "sim-phone"])
+    ap.add_argument("rest", nargs="*")
+    ap.add_argument("--wait", type=float, default=0)
     ap.add_argument("--relay", default="")
     ap.add_argument("--seconds", type=int, default=120)
+    ap.add_argument("--bot", default="")
+    ap.add_argument("--into", default=None)
+    ap.add_argument("--submit", action="store_true")
+    ap.add_argument("--after", type=int, default=0)
+    ap.add_argument("--no-tunnel", action="store_true")
     a = ap.parse_args()
     if a.relay:
         os.environ["SWYPE_RELAY"] = a.relay
@@ -311,23 +973,42 @@ def main():
         code, relay = parse_pair_text(sys.stdin.read())
         if not code:
             sys.exit("No pair code on stdin. Paste the text Swype shares, or just the code.")
-        os.makedirs(os.path.dirname(CONF), mode=0o700, exist_ok=True)
-        fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump({"code": code, "relay": a.relay or relay or DEFAULT_RELAY}, f)
-        os.chmod(CONF, 0o600)
+        save_conf(code, a.relay or relay or DEFAULT_RELAY, a.bot or None)
         print("Saved pair code to", CONF, "(the code itself is not printed)")
         return
+    if a.cmd == "pair-link":
+        bot = a.bot or bot_name()
+        token, link = make_pair_link(bot, a.relay)
+        print("Send this to the user privately; one tap on the phone connects Swype (valid 10 min, one use):")
+        print(link, flush=True)
+        code = await_pairing(token, bot, a.relay, wait=a.wait or 600)
+        print("Paired; saved to", CONF if code else "", "(code not printed)" if code else "No phone answered in time.")
+        sys.exit(0 if code else 1)
     if a.cmd == "mcp":
-        return mcp()
+        return mcp(tunnel=not a.no_tunnel)
+    if a.cmd == "session":
+        return serve_session(tunnel=not a.no_tunnel)
     if a.cmd == "sim-phone":
         return sim_phone(a.seconds)
     if a.cmd == "run":
-        if not a.task:
+        if not a.rest:
             sys.exit("run needs a task")
-        r = run_and_wait(a.task, a.wait)
+        r = run_and_wait(" ".join(a.rest), int(a.wait), caller=smart_call)
+    elif a.cmd == "screen":
+        r = session_call({"op": "screen"}) or call("observe")
+    elif a.cmd == "events":
+        r = session_call({"op": "events", "after": a.after, "wait": a.wait}, timeout=a.wait + 15)
+        if r is None:
+            sys.exit("No live session. Start one: swype.py session")
+    elif a.cmd == "act":
+        r = smart_call("act", parse_act(a.rest, a.into, a.submit), timeout=150)
+    elif a.cmd == "wake-name":
+        if not a.rest:
+            sys.exit("wake-name needs a name")
+        r = smart_call("set_wake_name", {"name": " ".join(a.rest)})
     else:
-        r = call({"ping": "ping", "observe": "observe", "status": "task_status", "stop": "stop_task"}[a.cmd])
+        r = smart_call({"ping": "ping", "observe": "observe", "status": "task_status", "stop": "stop_task",
+                        "watch": "watch", "unwatch": "unwatch"}[a.cmd])
     print(json.dumps(r, ensure_ascii=False, indent=2))
 
 
