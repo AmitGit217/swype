@@ -15,16 +15,16 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Always-on offline listening, like a phone call: one raw microphone stream (VOICE_COMMUNICATION source,
- * with the phone's echo canceller and noise suppressor when it has them), Silero VAD to find speech, and
- * Whisper to turn each spoken turn into text. Nothing leaves the phone.
+ * Always-on offline listening, like a phone call: one raw microphone stream (VOICE_COMMUNICATION source on
+ * the loudspeaker with hardware AEC, VOICE_RECOGNITION on headphones without AEC), Silero VAD to find speech,
+ * and Whisper to turn each spoken turn into text. Nothing leaves the phone.
  *
  * Events (always on the main thread):
  *  - onSpeechStart: the user started talking (used for instant barge-in: the voice stops at once),
  *  - onPartial: a live caption of the turn so far (decoded about once a second while the user talks),
  *  - onFinal: the finished turn, with its language ("en" / "es").
- * While [echoGuard] is on (the phone is speaking on its loudspeaker) speech has to last longer before it
- * counts as the user, so the phone's own voice leaking past the echo canceller doesn't interrupt itself.
+ * While [echoGuard] is on (plus a 250 ms echo tail after it clears) speech has to last longer before it
+ * counts as the user, so loudspeaker reverb doesn't interrupt or trigger a phantom turn.
  */
 class Ears(private val ctx: Context, private val listener: Listener) {
     interface Listener {
@@ -34,7 +34,16 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         fun onEarsError(message: String) {}
     }
 
-    @Volatile var echoGuard = false
+    @Volatile private var _echoGuard = false
+    @Volatile private var echoGuardClearedAt = 0L
+    var echoGuard: Boolean
+        get() = _echoGuard
+        set(value) {
+            if (_echoGuard && !value) echoGuardClearedAt = System.currentTimeMillis()
+            else if (value) echoGuardClearedAt = 0L
+            _echoGuard = value
+        }
+
     /** Language to fall back on when Whisper isn't sure (the last one the user spoke). */
     @Volatile var lang = "en"
     /** Live captions cost CPU; the wake-name service turns them off. */
@@ -42,6 +51,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
 
     private val main = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    private val reopenForRoute = AtomicBoolean(false)
     private var thread: Thread? = null
     private val decoder = Executors.newSingleThreadExecutor { r -> Thread(r, "ears-decode") }
     private val partialBusy = AtomicBoolean(false)
@@ -50,6 +60,12 @@ class Ears(private val ctx: Context, private val listener: Listener) {
     /** Which microphone path is open (MediaRecorder.AudioSource), for logs and tests. */
     @Volatile var source = VoicePolicy.SOURCE_VOICE_COMMUNICATION
         private set
+
+    private val routeListener: (Boolean) -> Unit = { headphones ->
+        if (running.get() && VoicePolicy.micSource(headphones) != source) {
+            reopenForRoute.set(true)
+        }
+    }
 
     val isRunning get() = running.get()
 
@@ -61,12 +77,15 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         if (running.get()) return true
         val vad = try { VoiceModels.newVad(ctx) } catch (t: Throwable) { listener.onEarsError("vad: " + (t.message ?: "")); return false }
         val rec = openMic() ?: run { vad.release(); listener.onEarsError("mic busy"); return false }
+        reopenForRoute.set(false)
+        CallAudio.addRouteListener(routeListener)
         running.set(true)
         thread = Thread({ loop(rec, vad) }, "ears").apply { priority = Thread.MAX_PRIORITY; start() }
         return true
     }
 
     fun stop() {
+        CallAudio.removeRouteListener(routeListener)
         running.set(false)
         thread?.let { try { it.join(800) } catch (_: Exception) { } }
         thread = null
@@ -100,13 +119,16 @@ class Ears(private val ctx: Context, private val listener: Listener) {
     }
 
     /**
-     * Echo canceller on (it removes the phone's own voice). The extra noise suppressor is turned off: on the
-     * call path it attenuates and smears speech, which made Whisper miss words; Whisper copes with noise itself.
+     * Hardware AEC on only for the loudspeaker call path (it removes the phone's own voice); off on
+     * VOICE_RECOGNITION (headphones) so it doesn't distort clean speech. Extra noise suppressor stays off:
+     * on the call path it attenuates and smears speech, which made Whisper miss words.
      */
     private fun attachEffects(session: Int, src: Int) {
         effects.forEach { try { it.release() } catch (_: Throwable) { } }
         effects.clear()
-        try { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(session)?.let { it.enabled = true; effects.add(it) } } catch (_: Throwable) { }
+        if (VoicePolicy.useHardwareAec(src)) {
+            try { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(session)?.let { it.enabled = true; effects.add(it) } } catch (_: Throwable) { }
+        }
         try { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(session)?.let { it.enabled = false; effects.add(it) } } catch (_: Throwable) { }
         if (src == VoicePolicy.SOURCE_VOICE_COMMUNICATION) {
             try { if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(session)?.let { it.enabled = true; effects.add(it) } } catch (_: Throwable) { }
@@ -116,6 +138,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
     private fun loop(first: AudioRecord, vad: com.k2fsa.sherpa.onnx.Vad) {
         var rec = first
         var dead = 0
+        var healthy = 0
         var reopened = 0
         val window = 512 // 32 ms at 16 kHz, Silero's window
         val pcm = ShortArray(window)
@@ -129,10 +152,19 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         try {
             rec.startRecording()
             while (running.get()) {
+                if (reopenForRoute.compareAndSet(true, false)) {
+                    Log.i(TAG, "audio route changed; reopening mic on matching path")
+                    try { rec.stop() } catch (_: Throwable) { }
+                    rec.release()
+                    rec = openMic() ?: throw IllegalStateException("mic lost on route change")
+                    rec.startRecording()
+                    dead = 0; healthy = 0
+                }
                 val n = rec.read(pcm, 0, window)
                 // A dead or silenced recorder (read errors, or nothing but zeros: another capture took the mic)
-                // left the call deaf for good. After ~2 s it is opened again.
+                // left the call deaf for good. After ~2 s it is opened again; healthy audio resets the cap.
                 if (VoicePolicy.isDeadWindow(pcm, n)) {
+                    healthy = 0
                     if (n <= 0) Thread.sleep(5)
                     if (++dead >= VoicePolicy.DEAD_MIC_WINDOWS && reopened < 5) {
                         Log.w(TAG, "mic gave no sound (read $n); opening it again")
@@ -143,7 +175,10 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                         rec.startRecording()
                     }
                     if (n <= 0) continue
-                } else dead = 0
+                } else {
+                    dead = 0
+                    if (reopened > 0 && ++healthy >= VoicePolicy.HEALTHY_RESET_WINDOWS) reopened = 0
+                }
                 if (muted) { vad.reset(); turn.clear(); inSpeech = false; announced = false; speechWindows = 0; continue }
                 val f = VoiceText.toFloat(pcm, n)
                 vad.acceptWaveform(f)
@@ -152,8 +187,9 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                     if (!inSpeech) { inSpeech = true; turn.clear(); turn.addAll(preRoll); speechWindows = 0; announced = false }
                     turn.add(f)
                     speechWindows++
-                    // ~130 ms of speech normally; ~450 ms while the phone itself is talking on the speaker.
-                    val need = VoicePolicy.announceWindows(echoGuard)
+                    // ~130 ms of speech normally; ~450 ms while the phone talks (plus 250 ms echo tail).
+                    val guard = VoicePolicy.effectiveEchoGuard(_echoGuard, echoGuardClearedAt, System.currentTimeMillis())
+                    val need = VoicePolicy.announceWindows(guard)
                     if (!announced && speechWindows >= need) { announced = true; main.post { listener.onSpeechStart() } }
                     val now = System.currentTimeMillis()
                     if (partials && announced && now - lastPartialAt > 900 && turn.size in 20..300 && partialBusy.compareAndSet(false, true)) {
@@ -189,6 +225,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         } catch (t: Throwable) {
             main.post { listener.onEarsError("mic: " + (t.message ?: t.javaClass.simpleName)) }
         } finally {
+            CallAudio.removeRouteListener(routeListener)
             try { rec.stop() } catch (_: Throwable) { }
             rec.release()
             vad.release()

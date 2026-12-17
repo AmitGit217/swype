@@ -5,9 +5,10 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
- * The 0.3.10 voice decisions, kept free of Android calls so they are unit-tested:
+ * The voice decisions, kept free of Android calls so they are unit-tested:
  *  - how loud and where the voice plays (it must always be heard on the loudspeaker),
- *  - which microphone path, VAD settings and input level give Whisper clear speech,
+ *  - which devices count as communication headsets (excluding A2DP-only / BLE speakers),
+ *  - which microphone path, AEC, VAD settings, echo tail, and input level give Whisper clear speech,
  *  - when hearing speech may cut the voice (never on the loudspeaker just because sound started:
  *    that was the phone hearing itself and cutting its own voice).
  */
@@ -56,6 +57,25 @@ object VoicePolicy {
     const val DEVICE_EARPIECE = 1
     const val DEVICE_SPEAKER = 2
 
+    /**
+     * Communication-capable headset device types (AudioDeviceInfo) where USAGE_VOICE_COMMUNICATION actually
+     * routes away from the loudspeaker and does not feed back into the phone's microphone.
+     * Excludes TYPE_BLUETOOTH_A2DP (8) and TYPE_BLE_SPEAKER (27): in MODE_IN_COMMUNICATION Android does not
+     * route call audio to A2DP-only speakers/watches, so treating them as headphones dropped audio onto the
+     * earpiece and disabled echo protection.
+     */
+    val COMM_HEADSET_TYPES = setOf(
+        3,  // TYPE_WIRED_HEADSET
+        4,  // TYPE_WIRED_HEADPHONES
+        7,  // TYPE_BLUETOOTH_SCO
+        22, // TYPE_USB_HEADSET
+        26, // TYPE_BLE_HEADSET
+    )
+
+    fun isCommHeadset(deviceType: Int): Boolean = deviceType in COMM_HEADSET_TYPES
+
+    fun hasCommHeadset(deviceTypes: Collection<Int>): Boolean = deviceTypes.any { it in COMM_HEADSET_TYPES }
+
     /** The voice reached the earpiece while no headphones are connected: it must be moved to the loudspeaker. */
     fun needsSpeakerFix(routedType: Int?, headphones: Boolean): Boolean = !headphones && routedType == DEVICE_EARPIECE
 
@@ -71,12 +91,21 @@ object VoicePolicy {
      */
     fun micSource(headphones: Boolean): Int = if (headphones) SOURCE_VOICE_RECOGNITION else SOURCE_VOICE_COMMUNICATION
 
+    /** Hardware AEC is only useful on the loudspeaker call path; with headphones it can smear the user's voice. */
+    fun useHardwareAec(micSource: Int): Boolean = micSource == SOURCE_VOICE_COMMUNICATION
+
     /** Silero VAD: 0.5 missed normal conversational speech; 0.6 s of silence ends a turn (0.45 cut people mid-sentence). */
     const val VAD_THRESHOLD = 0.35f
     const val VAD_MIN_SILENCE = 0.6f
     const val VAD_MIN_SPEECH = 0.15f
     /** Audio kept from before the VAD fires so first syllables are not lost (10 x 32 ms). */
     const val PRE_ROLL_WINDOWS = 10
+
+    /** Echo-guard holdover (ms) after the phone stops speaking so loudspeaker reverb doesn't fire a phantom turn. */
+    const val ECHO_TAIL_MS = 250L
+
+    fun effectiveEchoGuard(echoGuard: Boolean, echoGuardClearedAtMs: Long, nowMs: Long): Boolean =
+        echoGuard || (echoGuardClearedAtMs > 0L && nowMs >= echoGuardClearedAtMs && nowMs - echoGuardClearedAtMs < ECHO_TAIL_MS)
 
     /** Speech windows (32 ms) before it counts as the user: ~130 ms normally, ~450 ms while the phone talks. */
     fun announceWindows(echoGuard: Boolean): Int = if (echoGuard) 14 else 4
@@ -102,6 +131,9 @@ object VoicePolicy {
 
     /** Consecutive failed or all-zero mic reads (32 ms each) after which the recorder is opened again (~2 s). */
     const val DEAD_MIC_WINDOWS = 62
+
+    /** Consecutive healthy (non-dead) mic windows (~1 s) before resetting the dead-mic reopen counter. */
+    const val HEALTHY_RESET_WINDOWS = 32
 
     /** A window of exact zeros: the system silenced this recorder (another capture took the mic) or it died. */
     fun isDeadWindow(pcm: ShortArray, n: Int): Boolean {
