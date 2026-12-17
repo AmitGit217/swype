@@ -9,32 +9,29 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
- * The mini's optional offline model: Qwen3-1.7B (dynamic INT4) run by Google LiteRT-LM, on the phone only.
- * The model is NOT in the APK. It is one separate file in the app's own storage, downloaded once from the free
- * public Hugging Face LiteRT community repo (no key, no paid service) when the user taps Download.
- * Until the file is there, the mini uses its offline rules and never pretends the model is loaded.
+ * The mini's offline model: Qwen3-1.7B (dynamic INT4) run by Google LiteRT-LM, on the phone only.
+ * Since 0.3.7 the model is bundled inside the APK as an uncompressed asset (assets/FILE), so there is no
+ * separate download and no button. LiteRT-LM needs a real file path, so on first use the model is copied
+ * once, automatically and with no user action, from the APK into the app's own storage (files/models/FILE).
+ * Later starts reuse that copy. If the copy fails (for example not enough free space), the mini uses its
+ * offline rules and never pretends the model is loaded.
  */
 object LocalModel {
     const val NAME = "Qwen3-1.7B (INT4)"
     const val FILE = "Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm"
+    const val ASSET = FILE
     const val BYTES = 977_184_032L
-    const val URL_ = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm"
 
-    @Volatile var downloading = false
+    @Volatile var preparing = false
         private set
-    @Volatile var downloaded = 0L
-        private set
-    @Volatile var lastError = ""
+    @Volatile var copied = 0L
         private set
     @Volatile var loading = false
         private set
     @Volatile var loadError = ""
         private set
-    @Volatile private var cancel = false
 
     private var engine: Engine? = null
     private val lock = Any()
@@ -43,88 +40,57 @@ object LocalModel {
     fun file(c: Context) = File(dir(c), FILE)
     private fun part(c: Context) = File(dir(c), FILE + ".part")
 
-    /** The model file is on the phone and complete. */
-    fun isDownloaded(c: Context): Boolean = file(c).let { it.isFile && it.length() == BYTES }
+    /** The model has been copied out of the APK into the app's storage and is complete. */
+    fun isExtracted(c: Context): Boolean = file(c).let { it.isFile && it.length() == BYTES }
 
     fun isReady(): Boolean = engine?.isInitialized() == true
 
     fun status(c: Context): String = when {
-        downloading -> "Downloading " + (downloaded * 100 / BYTES) + "%"
         isReady() -> NAME + " · ready, offline"
+        preparing -> "Preparing " + NAME + " " + (copied * 100 / BYTES) + "%"
         loading -> "Loading " + NAME + "…"
-        isDownloaded(c) -> NAME + " · downloaded" + if (loadError.isNotBlank()) " · " + loadError else ""
-        lastError.isNotBlank() -> "Not downloaded · " + lastError
-        else -> "Not downloaded (about 977 MB, once)"
+        loadError.isNotBlank() -> NAME + " · " + loadError
+        isExtracted(c) -> NAME + " · on this phone"
+        else -> NAME + " · included in the app"
     }
 
-    /** Downloads the model once, on a background thread. Resumes nothing: a failed download starts over. */
-    fun download(c: Context, onChange: () -> Unit) {
-        if (downloading || isDownloaded(c)) return
-        downloading = true; cancel = false; downloaded = 0; lastError = ""
-        val app = c.applicationContext
-        Thread({
-            try {
-                dir(app).mkdirs()
-                val free = dir(app).usableSpace
-                if (free < BYTES + 200_000_000L) throw IllegalStateException("not enough free space")
-                val p = part(app)
-                var url = URL(URL_)
-                var conn: HttpURLConnection
-                var hops = 0
-                while (true) {
-                    conn = url.openConnection() as HttpURLConnection
-                    conn.connectTimeout = 20000; conn.readTimeout = 60000
-                    conn.instanceFollowRedirects = false
-                    val code = conn.responseCode
-                    if (code in 300..399 && hops < 6) {
-                        val loc = conn.getHeaderField("Location") ?: throw IllegalStateException("redirect without location")
-                        conn.disconnect(); url = URL(url, loc); hops++; continue
-                    }
-                    if (code !in 200..299) throw IllegalStateException("HTTP " + code)
-                    break
-                }
-                conn.inputStream.use { input ->
-                    p.outputStream().use { out ->
-                        val buf = ByteArray(1 shl 16)
-                        var last = 0L
-                        while (true) {
-                            if (cancel) throw InterruptedException("cancelled")
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - last > 500) { last = now; onChange() }
-                        }
+    /** Copies the bundled model from the APK into files/models once. Returns true when the file is ready. */
+    fun ensureExtracted(c: Context): Boolean {
+        if (isExtracted(c)) return true
+        preparing = true; copied = 0
+        val p = part(c)
+        return try {
+            dir(c).mkdirs()
+            p.delete()
+            if (dir(c).usableSpace < BYTES + 100_000_000L) throw IllegalStateException("not enough free space")
+            c.assets.open(ASSET).use { input ->
+                p.outputStream().use { out ->
+                    val buf = ByteArray(1 shl 20)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        copied += n
                     }
                 }
-                conn.disconnect()
-                if (p.length() != BYTES) throw IllegalStateException("incomplete download")
-                file(app).delete()
-                if (!p.renameTo(file(app))) throw IllegalStateException("couldn't save the file")
-            } catch (e: Throwable) {
-                part(app).delete()
-                lastError = if (cancel) "" else (e.message ?: e.javaClass.simpleName).take(80)
-            } finally {
-                downloading = false
-                onChange()
             }
-        }, "swype-model-download").start()
-        onChange()
+            if (p.length() != BYTES) throw IllegalStateException("bundled model copy incomplete")
+            file(c).delete()
+            if (!p.renameTo(file(c))) throw IllegalStateException("couldn't save the model")
+            loadError = ""
+            true
+        } catch (t: Throwable) {
+            p.delete()
+            loadError = (t.message ?: t.javaClass.simpleName).take(80)
+            false
+        } finally { preparing = false }
     }
 
-    fun cancelDownload() { cancel = true }
-
-    fun delete(c: Context) {
-        synchronized(lock) { try { engine?.close() } catch (_: Exception) {}; engine = null }
-        file(c).delete(); part(c).delete()
-    }
-
-    /** Loads the engine once (seconds). GPU first, CPU if the GPU can't. Returns true when ready. */
+    /** Loads the engine once (seconds), copying the bundled model out first if needed. GPU first, CPU if the GPU can't. */
     fun load(c: Context): Boolean {
         synchronized(lock) {
             if (isReady()) return true
-            if (!isDownloaded(c)) return false
+            if (!ensureExtracted(c)) return false
             loading = true
             try {
                 val path = file(c).absolutePath

@@ -11,3 +11,4 @@ app/src/main/assets/model-en-us/
 screens/*.tmp
 app/src/test/snapshots/
 design-ref/
+app/src/main/assets/*.litertlm

@@ -88,7 +88,6 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
         buildUi()
         pendingFirst = intent?.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null }
-        refreshModelButton()
         warmModel()
         tts = TextToSpeech(this) { st -> main.post { onTtsReady(st) } }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
@@ -141,12 +140,6 @@ class MiniCallActivity : Activity(), RecognitionListener {
         // Live captions: his words appear here while he is still speaking.
         liveLine = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 16f; setTextColor(getColor(R.color.muted)); visibility = View.GONE }
         root.addView(liveLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
-
-        modelButton = Button(this).apply {
-            setTextAppearance(R.style.Btn_Soft); background = getDrawable(R.drawable.btn_soft); textSize = 13f
-            setOnClickListener { onModelButton() }
-        }
-        root.addView(modelButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(6) })
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = getDrawable(R.drawable.bg_field); setPadding(dp(6), dp(4), dp(6), dp(4)) }
         typed = EditText(this).apply { hint = "Or type"; background = null; setPadding(dp(10), 0, dp(8), 0); setTextColor(getColor(R.color.ink)) }
@@ -484,34 +477,10 @@ class MiniCallActivity : Activity(), RecognitionListener {
         }, "mini-model").start()
     }
 
-    private lateinit var modelButton: Button
-
-    private fun refreshModelButton() {
-        if (!::modelButton.isInitialized) return
-        val downloaded = LocalModel.isDownloaded(this)
-        modelButton.text = when {
-            LocalModel.downloading -> "Smart model: " + LocalModel.status(this) + " · tap to cancel"
-            downloaded -> "Smart model: " + LocalModel.status(this)
-            else -> "Get the smart offline model · " + LocalModel.status(this)
-        }
-        modelButton.visibility = if (downloaded && LocalModel.isReady()) View.GONE else View.VISIBLE
-    }
-
-    private fun onModelButton() {
-        if (LocalModel.downloading) { LocalModel.cancelDownload(); return }
-        if (LocalModel.isDownloaded(this)) { warmModel(); return }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Download the smart model?")
-            .setMessage("One download of about 977 MB (" + LocalModel.NAME + ") from Hugging Face, free, no account. Wi-Fi is best. After that it runs on this phone, offline. Until then the mini uses its offline rules.")
-            .setPositiveButton("Download") { _, _ -> LocalModel.download(this) { main.post { refreshModelButton(); if (LocalModel.isDownloaded(this)) warmModel() } } }
-            .setNegativeButton("Not now", null)
-            .show()
-    }
-
-    /** Loads the model in the background if it is on the phone. */
+    /** Prepares the bundled model in the background: copies it out of the APK once, then loads it. No user action. */
     private fun warmModel() {
-        if (!LocalModel.isDownloaded(this) || LocalModel.isReady() || LocalModel.loading) return
-        Thread({ LocalModel.load(this); main.post { refreshModelButton() } }, "mini-model-load").start()
+        if (LocalModel.isReady() || LocalModel.loading || LocalModel.preparing) return
+        Thread({ LocalModel.load(this) }, "mini-model-load").start()
     }
 
     private fun accessibilityOff(es: Boolean) = if (es)

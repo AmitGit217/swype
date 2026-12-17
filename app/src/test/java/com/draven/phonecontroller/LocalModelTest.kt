@@ -21,8 +21,8 @@ class LocalModelTest {
         assertFalse(q.contains("Text on the screen"))
     }
 
-    @Test fun modelIsSeparateFromApk() {
+    @Test fun modelIsBundledInApk() {
         assertEquals(977_184_032L, LocalModel.BYTES)
-        assertTrue(LocalModel.URL_.startsWith("https://huggingface.co/litert-community/"))
+        assertEquals("Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm", LocalModel.ASSET)
     }
 }
