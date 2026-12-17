@@ -41,12 +41,12 @@ object VoiceModels {
     } catch (_: Exception) { false }
 
     /** A new voice-activity detector (each listener owns one; they are small). */
-    fun newVad(c: Context, minSilence: Float = 0.45f): Vad = Vad(
+    fun newVad(c: Context, minSilence: Float = VoicePolicy.VAD_MIN_SILENCE): Vad = Vad(
         c.assets,
         VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
-                model = "$DIR/vad/silero_vad.onnx", threshold = 0.5f, minSilenceDuration = minSilence,
-                minSpeechDuration = 0.2f, windowSize = 512, maxSpeechDuration = 14f,
+                model = "$DIR/vad/silero_vad.onnx", threshold = VoicePolicy.VAD_THRESHOLD, minSilenceDuration = minSilence,
+                minSpeechDuration = VoicePolicy.VAD_MIN_SPEECH, windowSize = 512, maxSpeechDuration = 14f,
             ),
             sampleRate = RATE, numThreads = 1, provider = "cpu",
         ),

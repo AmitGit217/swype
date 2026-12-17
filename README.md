@@ -10,6 +10,8 @@ Swype lets the AI you already talk to see and use your Android phone, the way Fr
 
 **Connecting an agent? Send it [CONNECT.md](CONNECT.md).** It explains the setup, so you don't have to.
 
+Version `0.3.10`: **fixes from the first real-phone test (Galaxy S23+).** The voice is heard again: on the loudspeaker Swype no longer hears its own voice and cuts itself off (it now stops only for words that aren't its reply; with headphones it still stops as soon as you talk), the loudspeaker route is checked and corrected, the call volume is raised to at least 70% during a call and the volume keys control it, the voice plays as 16-bit audio at a clearer level, and any sentence the neural voice can't say is said by Android's voice instead. It hears you better: a more sensitive speech detector (0.35) that waits 0.6 s before ending your turn, the clean speech-recognition mic with headphones, no extra noise suppressor on the call mic, quiet speech raised before Whisper, and a mic that goes silent is opened again. Cleaner round buttons on the call screen (white discs, 24dp icons, a balanced eye on the right, a white stop square) and a real gear icon top right.
+
 Version `0.3.9`: **a live voice agent for the phone, fully offline, any AI.**
 
 - **Talks like a call.** One always-open microphone stream (voice-call source, the phone's echo canceller and noise suppressor), [Silero VAD](https://github.com/snakers4/silero-vad) and [Whisper](https://github.com/openai/whisper) base (English + Spanish, language detected each turn) hear you; [Piper](https://github.com/rhasspy/piper) neural voices answer sentence by sentence. Start talking and its voice stops at once (barge-in); if it was only noise it carries on. All run on the phone by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx); Android's own recognizer and TTS are used only if the neural engine can't load.
@@ -129,7 +131,7 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 ## Limits
 
 - This is a debug build, signed with the Android debug key. The APK is about 1.2 GB: Qwen3-1.7B (~980 MB) plus the voice models (~230 MB) and sherpa-onnx (arm64 only).
-- 0.3.9's voice engine has not been tried on a physical phone yet: latency, the echo canceller during barge-in on the loudspeaker, and Whisper's accuracy on real speech are untested. The models and the sherpa-onnx configuration were checked on a computer with the same release.
+- 0.3.10's voice fixes were checked in unit tests and the Piper voices on a computer (sherpa-onnx 1.13.8: 22050 Hz, audible output), not yet on the phone. On the loudspeaker, talking over Swype cuts its voice once the live caption shows your words (about a second), not instantly; with headphones it is instant. Logs: `adb logcat -s Swype/voice Swype/audio Swype/ears`.
 - The direct link needs `cloudflared` and a network that allows Cloudflare tunnels. Where that's blocked, the relay limits above apply.
 - Some phones (Samsung, Xiaomi) may still pause background apps. If your bot can't connect, open Swype once.
 - Inter font: SIL Open Font License 1.1. sherpa-onnx and onnxruntime: Apache 2.0 / MIT. Whisper: MIT. Silero VAD: MIT. Piper voices: see each `MODEL_CARD` in `assets/voice/tts-*` (amy: Mycroft mimic3 dataset; sharvard: CC BY 3.0). espeak-ng data: GPL-3.0. Qwen3: Apache 2.0.

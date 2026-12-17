@@ -98,6 +98,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         WakeWordService.stop(this)
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
         buildUi()
+        // The voice plays on the call stream: the volume keys must change that one, not the media volume.
+        volumeControlStream = android.media.AudioManager.STREAM_VOICE_CALL
         pendingFirst = intent?.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null }
         warmModel()
         VoiceModels.warm(this)
@@ -190,19 +192,24 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         typeRow = row
         root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) })
 
-        val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        fun round(icon: Int, color: Int, desc: String, size: Int, click: () -> Unit) = ImageButton(this).apply {
+        val icons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; clipChildren = false; clipToPadding = false; setPadding(0, dp(4), 0, dp(4)) }
+        // 0.3.10: side buttons are white discs with a hairline edge and a soft shadow (they vanished into the page
+        // before), each with a 24dp icon centred in a 56dp target; the end button's square is white on red.
+        fun round(icon: Int, color: Int?, desc: String, size: Int, click: () -> Unit) = ImageButton(this).apply {
             setImageResource(icon); contentDescription = desc; scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(size / 4), dp(size / 4), dp(size / 4), dp(size / 4))
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+            val pad = dp((size - CallIcons.ICON_DP) / 2)
+            setPadding(pad, pad, pad, pad)
+            background = if (color == null) getDrawable(R.drawable.btn_round_side) else GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+            if (color != null) imageTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.card))
+            elevation = dp(if (color == null) 2 else 4).toFloat()
             setOnClickListener { click() }
-        }.also { icons.addView(it, LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginStart = dp(14); marginEnd = dp(14) }) }
-        round(R.drawable.ic_keyboard, getColor(R.color.soft), "Type", 56) {
+        }.also { icons.addView(it, LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginStart = dp(CallIcons.GAP_DP); marginEnd = dp(CallIcons.GAP_DP) }) }
+        round(R.drawable.ic_keyboard, null, "Type", CallIcons.SIDE_DP) {
             row.visibility = if (row.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (row.visibility == View.VISIBLE) typed.requestFocus()
         }
-        round(R.drawable.ic_stop, getColor(R.color.red), "End", 68) { finish() }
-        round(R.drawable.ic_eye, getColor(R.color.soft), "Read the screen", 56) { handle(if (heardLang == "es") "qué hay en la pantalla" else "what's on my screen") }
+        round(R.drawable.ic_stop, getColor(R.color.red), "End", CallIcons.END_DP) { finish() }
+        round(R.drawable.ic_eye, null, "Read the screen", CallIcons.SIDE_DP) { handle(if (heardLang == "es") "qué hay en la pantalla" else "what's on my screen") }
         root.addView(icons)
         setContentView(root)
         orbState("idle")
@@ -262,6 +269,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         afterSpeak = then
         state("Speaking")
         ears?.echoGuard = !headphones()
+        CallAudio.route(getSystemService(AUDIO_SERVICE) as android.media.AudioManager)
         mouth.speak(text, l) { spoken() }
         // Fallback recognizer with headphones: keep the microphone open while it speaks (barge-in).
         if (fallbackMic && headphones() && !listening) main.postDelayed({ if (speakingText.isNotEmpty()) listen() }, 250)
@@ -320,7 +328,10 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
 
     override fun onSpeechStart() {
         if (ended) return
-        if (speakingText.isNotEmpty()) bargeIn()
+        // On the loudspeaker the "speech" is very often the phone's own voice: cutting here silenced Swype
+        // after half a second, again and again. There the voice is cut only when the live captions show
+        // words that aren't the reply (heardPartial / heardFinal).
+        if (speakingText.isNotEmpty()) { if (VoicePolicy.cutOnSpeechStart(headphones())) bargeIn() else return }
         orbState("hearing")
         if (!resumed) ControllerService.instance?.overlay?.act("👂", "")
     }
