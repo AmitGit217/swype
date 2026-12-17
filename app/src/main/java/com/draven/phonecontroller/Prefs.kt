@@ -42,7 +42,16 @@ object Prefs {
 
     /** Remote control across the internet through a free relay. Off until the user turns it on. */
     const val DEFAULT_RELAY = "https://ntfy.sh"
+    /**
+     * Remote control. A paired phone turns it on by itself once the accessibility service runs, unless the
+     * user switched it off in Advanced (remoteOff).
+     */
     fun remote(c: Context) = p(c).getBoolean("remote", false)
+    fun remoteOff(c: Context) = p(c).getBoolean("remoteOff", false)
+    fun setRemoteOff(c: Context, v: Boolean) = p(c).edit().putBoolean("remoteOff", v).apply()
+    fun autoRemote(c: Context) {
+        if (!remote(c) && !remoteOff(c)) { setRemote(c, true); StepLog.add("🌐 Remote control on · connecting to " + botLabel(c)) }
+    }
     fun setRemote(c: Context, v: Boolean) = p(c).edit().putBoolean("remote", v).apply()
     fun relay(c: Context) = p(c).getString("relay", "")!!.trim().ifBlank { DEFAULT_RELAY }
     fun setRelay(c: Context, v: String) = p(c).edit().putString("relay", v.trim()).apply()

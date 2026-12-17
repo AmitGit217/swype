@@ -67,13 +67,14 @@
             style="@style/T.Label"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="GET SET UP" />
+            android:text="ONE STEP" />
         <LinearLayout
             android:id="@+id/setupList"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:orientation="vertical" />
+            android:orientation="vertical"
+            android:visibility="gone" />
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -296,7 +297,6 @@
                     android:layout_marginTop="2dp"
                     android:text="Off" />
             </LinearLayout>
-            <Switch android:id="@+id/remoteSwitch" style="@style/Toggle" />
         </LinearLayout>
         <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="36dp" android:background="@color/line" />
         <LinearLayout
@@ -346,7 +346,6 @@
                     android:layout_marginTop="2dp"
                     android:text="Off" />
             </LinearLayout>
-            <Switch android:id="@+id/wakeSwitch" style="@style/Toggle" />
         </LinearLayout>
     </LinearLayout>
 
@@ -410,7 +409,12 @@
             android:orientation="vertical"
             android:paddingBottom="14dp"
             android:visibility="gone">
-            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="MODEL" />
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="CONNECTION" />
+            <Switch android:id="@+id/remoteSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Remote control" />
+            <Switch android:id="@+id/wakeSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Listen for the wake name" />
+            <TextView style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textSize="12sp" android:text="Remote control turns on by itself once Swype is allowed to see and tap. Turn it off here to disconnect your bot." />
+
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="MODEL" />
             <Spinner
                 android:id="@+id/provider"
                 android:layout_width="match_parent"

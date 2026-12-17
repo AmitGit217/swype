@@ -57,6 +57,7 @@ class ControllerService : AccessibilityService() {
             }
         } catch (_: Exception) { }
         StepLog.add("✅ Controller is on")
+        Prefs.autoRemote(this)
         refreshServer()
         refreshRemote()
         if (Prefs.setupPending(this)) {

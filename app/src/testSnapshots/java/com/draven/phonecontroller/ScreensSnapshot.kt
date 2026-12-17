@@ -50,13 +50,13 @@ open class ScreensSnapshot {
         set(v, R.id.status, "Off")
         v.findViewById<ImageView>(R.id.statusDot).setImageResource(R.drawable.dot_red)
         set(v, R.id.botHeader, "YOUR BOT"); set(v, R.id.wakeTitle, "Wake name")
-        set(v, R.id.remoteLine, "Off"); set(v, R.id.liveLine, "Needs remote control"); set(v, R.id.wakeLine, "Pair with your bot first, or set a name in settings")
+        set(v, R.id.remoteLine, "Turns on when allowed"); set(v, R.id.liveLine, "Needs remote control"); set(v, R.id.wakeLine, "Pair with your bot first, or set a name in settings")
         v.findViewById<Switch>(R.id.remoteSwitch).isChecked = false
         v.findViewById<Switch>(R.id.wakeSwitch).isChecked = false
         v.findViewById<ImageView>(R.id.liveDot).setImageResource(R.drawable.dot_grey)
-        set(v, R.id.setupTitle, "GET SET UP · 1 OF 3")
-        set(v, R.id.setupStep, "Turn on Swype Controller")
-        set(v, R.id.setupDetail, "Android asks you once: Swype Controller, On, Allow. Swype comes back here by itself.")
+        set(v, R.id.setupTitle, "ONE STEP")
+        set(v, R.id.setupStep, "Allow Swype to see and tap")
+        set(v, R.id.setupDetail, "Android asks you once: Swype Controller, On, Allow. After that Swype connects to your bot by itself. Nothing else to set up.")
         set(v, R.id.setupGo, "Open accessibility")
         v.findViewById<TextView>(R.id.setupAlt).visibility = View.GONE
         set(v, R.id.log, "Nothing yet. Ask Swype to do something.")

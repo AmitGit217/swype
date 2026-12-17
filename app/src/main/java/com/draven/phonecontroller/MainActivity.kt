@@ -9,7 +9,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.view.View
@@ -24,7 +23,6 @@ import android.widget.TextView
 import android.widget.ImageView
 import android.Manifest
 import android.content.pm.PackageManager
-import android.view.Gravity
 import android.widget.Toast
 
 class MainActivity : Activity() {
@@ -190,6 +188,7 @@ class MainActivity : Activity() {
     private fun adopt(code: String, botName: String) {
         Prefs.setToken(this, code)
         if (botName.isNotEmpty()) Prefs.setBotName(this, botName)
+        Prefs.setRemoteOff(this, false)
         Prefs.setRemote(this, true)
         ControllerService.instance?.refreshRemote()
         StepLog.add("🤝 Paired with " + Prefs.botLabel(this) + " from its link")
@@ -204,6 +203,7 @@ class MainActivity : Activity() {
         ControllerService.onRemoteState = remoteListener
         WakeWordService.onState = wakeListener
         if (Prefs.wake(this) && !WakeWordService.running && micGranted()) WakeWordService.start(this)
+        if (serviceOn()) { Prefs.autoRemote(this); ControllerService.instance?.refreshRemote() }
         refreshLog()
         refreshStatus()
     }
@@ -301,87 +301,25 @@ class MainActivity : Activity() {
             LocalServer.PORT + "/task\n\nOr share any text to Swype: it fills the box, you tap Run."
     }
 
-    // ---------- Setup checklist: one clear next step at a time ----------
-
-    private enum class Step { ACCESSIBILITY, PAIR, BATTERY, DONE }
-
-    private fun batteryOk(): Boolean =
-        Prefs.skipBattery(this) || (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
-
-    /** Only what Android forces the user to tap, plus the pair link. Everything else happens by itself. */
-    private fun nextStep(): Step = when {
-        !serviceOn() -> Step.ACCESSIBILITY
-        !Prefs.remote(this) || !paired() -> Step.PAIR
-        !batteryOk() -> Step.BATTERY
-        else -> Step.DONE
-    }
-
-    /** Paired = the bot has connected with this code, or the code came from the bot's own link. */
-    private fun paired() = Prefs.remoteUsed(this) || Prefs.botName(this).isNotBlank()
-
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private fun stepRow(state: Int, label: String): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(36) }
-        row.addView(ImageView(this).apply {
-            setImageResource(when (state) { 2 -> R.drawable.step_done; 1 -> R.drawable.step_now; else -> R.drawable.step_todo })
-        }, LinearLayout.LayoutParams(dp(22), dp(22)))
-        row.addView(TextView(this).apply {
-            text = label
-            textSize = 15f
-            typeface = resources.getFont(if (state == 1) R.font.inter_600 else R.font.inter_400)
-            setTextColor(getColor(if (state == 0) R.color.muted else R.color.ink))
-            setPadding(dp(12), 0, 0, 0)
-        })
-        return row
-    }
+    // ---------- Setup: the one step Android forces (accessibility). Everything else happens by itself. ----------
 
     private fun refreshSetup() {
-        val step = nextStep()
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val items = listOf(
-            Step.ACCESSIBILITY to "Allow Swype to see and tap",
-            Step.PAIR to "Connect to " + Prefs.botLabel(this),
-            Step.BATTERY to "Stay reachable" + if (Prefs.skipBattery(this) && !pm.isIgnoringBatteryOptimizations(packageName)) " (skipped)" else "",
-        )
-        val done = mapOf(Step.ACCESSIBILITY to serviceOn(), Step.PAIR to (Prefs.remote(this) && paired()), Step.BATTERY to batteryOk())
-        setupList.removeAllViews()
-        for ((st, label) in items) setupList.addView(stepRow(if (st == step) 1 else if (done[st] == true) 2 else 0, label))
+        setupList.visibility = View.GONE
         setupAlt.visibility = View.GONE
         setupAlt.setOnClickListener(null)
-        setupTitle.text = "GET SET UP · " + (items.indexOfFirst { it.first == step } + 1).coerceAtLeast(1) + " OF 3"
-        when (step) {
-            Step.ACCESSIBILITY -> {
-                setupStep.text = "Turn on Swype Controller"
-                setupDetail.text = "Android asks you once: Swype Controller, On, Allow. Swype comes back here by itself."
-                setupGo.text = "Open accessibility"
-                setupGo.setOnClickListener { openAccessibility() }
-                if (Build.VERSION.SDK_INT >= 33) {
-                    setupAlt.visibility = View.VISIBLE
-                    setupAlt.text = "Switch greyed out? Tap here, then ⋮, Allow restricted settings"
-                    setupAlt.setOnClickListener { openAppInfo() }
-                }
-            }
-            Step.PAIR -> {
-                setupStep.text = "Tap the link " + Prefs.botLabel(this) + " sends you"
-                setupDetail.text = "Ask your bot to connect Swype. It sends you a link; one tap pairs this phone. End-to-end encrypted, and send, delete, pay and passwords still ask you."
-                setupGo.text = "Share a code instead"
-                setupGo.setOnClickListener { Prefs.setRemote(this, true); ControllerService.instance?.refreshRemote(); sharePairCode() }
-            }
-            Step.BATTERY -> {
-                setupStep.text = "Stay reachable"
-                setupDetail.text = "So " + Prefs.botLabel(this) + " can reach the phone when the screen is off."
-                setupGo.text = "Allow"
-                setupGo.setOnClickListener { askBattery() }
-                setupAlt.visibility = View.VISIBLE
-                setupAlt.text = "Skip"
-                setupAlt.setOnClickListener { Prefs.setSkipBattery(this, true); refreshStatus() }
-                // Ask once by itself (Android shows its own one-tap dialog).
-                if (!Prefs.batteryAsked(this)) { Prefs.setBatteryAsked(this, true); askBattery() }
-            }
-            Step.DONE -> {}
+        if (serviceOn()) { setupBox.visibility = View.GONE; return }
+        setupBox.visibility = View.VISIBLE
+        setupTitle.text = "ONE STEP"
+        setupStep.text = "Allow Swype to see and tap"
+        setupDetail.text = "Android asks you once: Swype Controller, On, Allow. After that Swype connects to " +
+            Prefs.botLabel(this) + " by itself. Nothing else to set up."
+        setupGo.text = "Open accessibility"
+        setupGo.setOnClickListener { openAccessibility() }
+        if (Build.VERSION.SDK_INT >= 33) {
+            setupAlt.visibility = View.VISIBLE
+            setupAlt.text = "Switch greyed out? Tap here, then ⋮, Allow restricted settings"
+            setupAlt.setOnClickListener { openAppInfo() }
         }
-        setupBox.visibility = if (step == Step.DONE) View.GONE else View.VISIBLE
     }
 
     // ---------- Wake word ----------
@@ -424,7 +362,7 @@ class MainActivity : Activity() {
     private fun remoteLabel(): String {
         val st = ControllerService.remoteState
         return when {
-            !Prefs.remote(this) -> "Off"
+            !Prefs.remote(this) -> if (Prefs.remoteOff(this)) "Off" else "Turns on when allowed"
             st == "connected" -> "Connected · encrypted"
             st == "connecting" -> "Connecting…"
             st == "off" -> "Waiting for the controller"
@@ -433,6 +371,7 @@ class MainActivity : Activity() {
     }
 
     private fun setRemote(on: Boolean) {
+        Prefs.setRemoteOff(this, !on)
         Prefs.setRemote(this, on)
         ControllerService.instance?.refreshRemote()
         refreshStatus()
@@ -451,20 +390,6 @@ class MainActivity : Activity() {
     private fun openAppInfo() {
         try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))) }
         catch (e: Exception) { toast("Open Settings → Apps → Swype") }
-    }
-
-    @android.annotation.SuppressLint("BatteryLife")
-    private fun askBattery() {
-        try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + packageName))) }
-        catch (e: Exception) {
-            try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) { toast("Open Settings → Battery") }
-        }
-    }
-
-    private fun sharePairCode() {
-        val text = "Swype pair code: " + Prefs.token(this) +
-            (if (Prefs.relay(this) != Prefs.DEFAULT_RELAY) "\nRelay: " + Prefs.relay(this) else "")
-        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Send to " + bot()))
     }
 
     private fun copyCode() {
