@@ -37,7 +37,7 @@ object ModelClient {
                         .put(JSONObject().put("role", "user").put("content", user)))
                 val headers = HashMap<String, String>()
                 if (cfg.apiKey.isNotBlank()) headers["Authorization"] = "Bearer " + cfg.apiKey
-                if (cfg.provider == Provider.OPENROUTER) headers["X-Title"] = "Draven Phone"
+                if (cfg.provider == Provider.OPENROUTER) headers["X-Title"] = "Swype"
                 val r = post(cfg.baseUrl + "/chat/completions", headers, body)
                 JSONObject(r).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
             }

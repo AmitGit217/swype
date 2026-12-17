@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/banner.png" alt="Draven Phone, a Freefall-style controller for Android" width="100%">
+  <img src="docs/banner.png" alt="Swype, a Freefall-style controller for Android" width="100%">
 </p>
 
-# Draven Phone
+# Swype
 
 **Say it. It taps, types, and scrolls.**
 
-Draven Phone is an Android app in the spirit of Freefall and OpenAI Skydive, built for the phone. You type or say a task. The app reads the screen and taps, types, scrolls, goes back, and goes home.
+Swype is an Android app in the spirit of Freefall and OpenAI Skydive, built for the phone. You type or say a task. The app reads the screen and taps, types, scrolls, goes back, and goes home.
 
 It is a first version, `0.1.0`. The debug APK builds, and 13 unit tests pass. It has not been tried on a physical phone yet.
 
@@ -20,11 +20,11 @@ It is a first version, `0.1.0`. The debug APK builds, and 13 unit tests pass. It
 
 ## Install
 
-1. Download `DravenPhone-0.1.0.apk` from the [latest release](../../releases).
+1. Download `Swype-0.1.0.apk` from the [latest release](../../releases).
 2. On the phone, allow installs from the browser or files app you used to download it.
 3. Open the APK and install it. This works on Android 8 or later, including Samsung and other Android phones.
-4. Open **Draven Phone**, then turn on **Draven Phone Controller** in Accessibility settings.
-5. If Android says the setting is restricted, open Settings, then Apps, then Draven Phone, then the menu, then **Allow restricted settings**, and turn the service on again.
+4. Open **Swype**, then turn on **Swype Controller** in Accessibility settings.
+5. If Android says the setting is restricted, open Settings, then Apps, then Swype, then the menu, then **Allow restricted settings**, and turn the service on again.
 
 The app cannot turn accessibility on by itself.
 

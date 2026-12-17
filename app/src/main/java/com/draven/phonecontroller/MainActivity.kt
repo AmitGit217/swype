@@ -92,7 +92,7 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.copyToken).setOnClickListener {
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                .setPrimaryClip(ClipData.newPlainText("Draven token", Prefs.token(this)))
+                .setPrimaryClip(ClipData.newPlainText("Swype token", Prefs.token(this)))
             toast("📋 Token copied")
         }
         findViewById<Button>(R.id.newToken).setOnClickListener { Prefs.newToken(this); refreshAgentInfo(); toast("🔄 New token") }
@@ -172,14 +172,14 @@ class MainActivity : Activity() {
             "\n\nIntent (adb / Tasker / any app):\nam broadcast -a " + TaskReceiver.ACTION_RUN +
             " -n " + packageName + "/.TaskReceiver --es task \"open Chrome\" --es token " + t +
             "\n\nHTTP (Termux, local agent, adb forward):\ncurl -H \"Authorization: Bearer " + t + "\" -d '{\"task\":\"read screen\"}' http://127.0.0.1:" +
-            LocalServer.PORT + "/task\n\nOr share any text to Draven Phone: it fills the box, you tap Run."
+            LocalServer.PORT + "/task\n\nOr share any text to Swype: it fills the box, you tap Run."
     }
 
     private fun run() {
         val text = task.text.toString().trim()
         if (text.isEmpty()) { toast("Type a task first"); return }
         val svc = ControllerService.instance
-        if (svc == null) { toast("Turn on Draven Phone in Accessibility first"); setupBox.visibility = View.VISIBLE; return }
+        if (svc == null) { toast("Turn on Swype in Accessibility first"); setupBox.visibility = View.VISIBLE; return }
         if (svc.runTask(text, "you")) moveTaskToBack(true) // let it act on the app you came from
     }
 
