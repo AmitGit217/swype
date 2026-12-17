@@ -128,7 +128,7 @@ class MainActivity : Activity() {
             val wn = findViewById<EditText>(R.id.wakeNameField).text.toString()
             if (WakeMatcher.cleanName(wn) != Prefs.wakeNameOverride(this)) { Prefs.setWakeNameOverride(this, wn); WakeWordService.restartIfRunning(this) }
             ControllerService.instance?.refreshRemote()
-            toast("Saved · " + p.label)
+            toast("Saved")
             refreshStatus()
         }
 
@@ -236,9 +236,12 @@ class MainActivity : Activity() {
 
     private fun applyProviderUi(p: Provider) {
         val demo = p == Provider.DEMO
-        model.visibility = if (demo) View.GONE else View.VISIBLE
-        baseUrl.visibility = if (demo) View.GONE else View.VISIBLE
-        apiKey.visibility = if (demo) View.GONE else View.VISIBLE
+        // 0.3.4: the cloud model, base URL and API key stay hidden. The mini works offline on the phone.
+        model.visibility = View.GONE
+        baseUrl.visibility = View.GONE
+        apiKey.visibility = View.GONE
+        provider.visibility = View.GONE
+        providerHint.visibility = View.GONE
         model.hint = "Model  (default " + p.defaultModel + ")"
         baseUrl.hint = "Base URL  (default " + p.defaultBase + ")"
         apiKey.hint = if (p.needsKey) "Your " + p.label + " API key" else "API key (optional)"
@@ -332,12 +335,9 @@ class MainActivity : Activity() {
     }
 
     private fun refreshAgentInfo() {
-        val t = Prefs.token(this)
-        agentInfo.text = "TOKEN " + t +
-            "\n\nIntent (adb / Tasker / any app):\nam broadcast -a " + TaskReceiver.ACTION_RUN +
-            " -n " + packageName + "/.TaskReceiver --es task \"open Chrome\" --es token " + t +
-            "\n\nHTTP (Termux, local agent, adb forward):\ncurl -H \"Authorization: Bearer " + t + "\" -d '{\"task\":\"read screen\"}' http://127.0.0.1:" +
-            LocalServer.PORT + "/task\n\nOr share any text to Swype: it fills the box, you tap Run."
+        // 0.3.4: the token and developer instructions are not shown.
+        agentInfo.text = ""
+        agentInfo.visibility = View.GONE
     }
 
     // ---------- Setup: the one step Android forces (accessibility). Everything else happens by itself. ----------
