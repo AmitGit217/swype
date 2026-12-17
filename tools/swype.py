@@ -115,15 +115,50 @@ def parse_pair_text(text):
     return code, relay.rstrip("/")
 
 
+VERSION = "0.3.10"
+_DETECTED_BOT = ""
+_KNOWN_CLIENTS = (
+    ("claude", "Claude"),
+    ("chatgpt", "ChatGPT"),
+    ("openai", "ChatGPT"),
+    ("grok", "Grok"),
+    ("cursor", "Cursor"),
+    ("gemini", "Gemini"),
+    ("copilot", "Copilot"),
+    ("windsurf", "Windsurf"),
+    ("cline", "Cline"),
+    ("codex", "Codex"),
+    ("draven", "Draven"),
+)
+_GENERIC_CLIENTS = {"mcp", "client", "mcp-client", "unknown", "test", "inspector"}
+
+
+def infer_bot_name(client_name):
+    """Maps an MCP clientInfo.name (e.g. 'claude-desktop', 'cursor-vscode') to a short spoken AI name."""
+    raw = str(client_name or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    for needle, label in _KNOWN_CLIENTS:
+        if needle in low:
+            return label
+    if low in _GENERIC_CLIENTS:
+        return ""
+    tok = re.split(r"[^A-Za-z0-9]+", raw)[0].strip()
+    if not tok or tok.lower() in _GENERIC_CLIENTS:
+        return ""
+    return tok[:24].capitalize() if tok.islower() else tok[:24]
+
+
 def bot_name():
     n = os.environ.get("SWYPE_BOT_NAME", "").strip()
     if not n and os.path.exists(CONF):
         try:
             with open(CONF) as f:
-                n = json.load(f).get("bot", "")
+                n = str(json.load(f).get("bot", "")).strip()
         except ValueError:
             n = ""
-    return n
+    return n or _DETECTED_BOT
 
 
 def save_conf(code, relay, bot=None):
@@ -231,14 +266,33 @@ def call(tool, args=None, timeout=30):
     return got["reply"]
 
 
-def run_and_wait(task, wait, caller=None):
+def run_and_wait(task, wait, caller=None, live=None):
     caller = caller or call
+    after = live.seq if live is not None else 0
     r = caller("run_task", {"task": task})
     if not r.get("ok") or not r["result"].get("accepted") or wait <= 0:
         return r
+    task_num = r["result"].get("task_number")
     end = time.time() + wait
     while time.time() < end:
-        time.sleep(5)  # gentle on the free relay's daily message limit
+        if live is not None:
+            rem = max(0.05, min(5.0, end - time.time()))
+            ev = live.wait_events(after=after, wait=rem, kinds={"task", "confirm"})
+            after = ev["last"]
+            matched = False
+            for e in ev["events"]:
+                if e.get("kind") == "confirm":
+                    matched = True
+                    break
+                if e.get("kind") == "task":
+                    ev_num = e.get("task_number")
+                    if task_num is None or ev_num is None or ev_num == task_num:
+                        matched = True
+                        break
+            if matched:
+                return caller("task_status")
+        else:
+            time.sleep(min(5.0, max(0.05, end - time.time())))  # gentle on the free relay's daily message limit
         s = caller("task_status")
         if s.get("ok") and not s["result"].get("busy"):
             return s
@@ -1365,7 +1419,8 @@ def mcp(tunnel=True):
         if name == "swype_run_task":
             if not str(a.get("task", "")).strip():
                 return {"ok": False, "error": "task is required"}
-            return run_and_wait(str(a["task"]), min(int(a.get("wait_seconds") or 0), 300), caller=L().request)
+            lv = L()
+            return run_and_wait(str(a["task"]), min(int(a.get("wait_seconds") or 0), 300), caller=lv.request, live=lv)
         if name == "swype_task_status":
             return L().request("task_status")
         if name == "swype_stop_task":
@@ -1404,8 +1459,14 @@ def mcp(tunnel=True):
         if mid is None:
             continue
         if method == "initialize":
-            res = {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2024-11-05"),
-                   "capabilities": {"tools": {}}, "serverInfo": {"name": "swype", "version": "0.3.2"}}
+            global _DETECTED_BOT
+            params = msg.get("params") or {}
+            cinfo = params.get("clientInfo") or {}
+            inferred = infer_bot_name(cinfo.get("name", ""))
+            if inferred:
+                _DETECTED_BOT = inferred
+            res = {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "swype", "version": VERSION}}
         elif method == "tools/list":
             res = {"tools": MCP_TOOLS}
         elif method == "tools/call":

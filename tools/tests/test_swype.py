@@ -611,5 +611,120 @@ class LiveSession(unittest.TestCase):
                 daemon.wait(10)
 
 
+
+
+class McpBridge(unittest.TestCase):
+    def test_infer_bot_name(self):
+        self.assertEqual("Claude", swype.infer_bot_name("claude-desktop"))
+        self.assertEqual("Claude", swype.infer_bot_name("claude-code"))
+        self.assertEqual("ChatGPT", swype.infer_bot_name("chatgpt-desktop"))
+        self.assertEqual("ChatGPT", swype.infer_bot_name("openai-codex"))
+        self.assertEqual("Grok", swype.infer_bot_name("grok-bot"))
+        self.assertEqual("Cursor", swype.infer_bot_name("cursor-vscode"))
+        self.assertEqual("Gemini", swype.infer_bot_name("gemini-cli"))
+        self.assertEqual("Perplexity", swype.infer_bot_name("perplexity-app"))
+        self.assertEqual("", swype.infer_bot_name("mcp-client"))
+        self.assertEqual("", swype.infer_bot_name(""))
+
+    def test_mcp_initialize_autonames_pair_link(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("SWYPE_")}
+            env["HOME"] = td
+            env["SWYPE_RELAY"] = "https://ntfy.sh"
+            msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "claude-desktop", "version": "1.0"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "swype_pair_link", "arguments": {"png_path": os.path.join(td, "qr.png")}}},
+            ]
+            p = subprocess.run([sys.executable, TOOL, "mcp", "--no-tunnel"],
+                               input="".join(json.dumps(m) + "\n" for m in msgs),
+                               env=env, capture_output=True, text=True, timeout=30)
+            out = {j["id"]: j for j in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual(swype.VERSION, out[1]["result"]["serverInfo"]["version"])
+            self.assertFalse(out[2]["result"]["isError"])
+            res = json.loads(out[2]["result"]["content"][0]["text"])
+            self.assertIn("b=Claude", res["link"])
+
+    def test_run_and_wait_wakes_immediately_on_task_event(self):
+        class FakeLive:
+            def __init__(self):
+                self.seq = 10
+                self.cond = threading.Condition()
+                self.events = []
+
+            def push(self, ev):
+                with self.cond:
+                    self.seq += 1
+                    e = dict(ev, n=self.seq)
+                    self.events.append(e)
+                    self.cond.notify_all()
+
+            def wait_events(self, after=0, wait=0.0, kinds=None):
+                end = time.time() + max(0.0, wait)
+                with self.cond:
+                    while True:
+                        out = [e for e in self.events if e["n"] > after and (not kinds or e.get("kind") in kinds)]
+                        if out or time.time() >= end:
+                            return {"events": out, "last": self.seq}
+                        self.cond.wait(end - time.time())
+
+        live = FakeLive()
+        calls = []
+
+        def fake_caller(tool, args=None):
+            calls.append(tool)
+            if tool == "run_task":
+                threading.Timer(0.08, lambda: live.push({"kind": "task", "task_number": 7, "result": "✓ Done"})).start()
+                return {"ok": True, "result": {"accepted": True, "task_number": 7, "busy": True}}
+            if tool == "task_status":
+                return {"ok": True, "result": {"busy": False, "task_number": 7, "result": "✓ Done", "waiting_for_user_confirm": False}}
+            raise AssertionError(tool)
+
+        t0 = time.time()
+        res = swype.run_and_wait("open WhatsApp", 15, caller=fake_caller, live=live)
+        elapsed = time.time() - t0
+        self.assertTrue(res["ok"])
+        self.assertEqual("✓ Done", res["result"]["result"])
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(["run_task", "task_status"], calls)
+
+    def test_run_and_wait_wakes_immediately_on_confirm_event(self):
+        class FakeLive:
+            def __init__(self):
+                self.seq = 3
+                self.cond = threading.Condition()
+                self.events = []
+
+            def push(self, ev):
+                with self.cond:
+                    self.seq += 1
+                    self.events.append(dict(ev, n=self.seq))
+                    self.cond.notify_all()
+
+            def wait_events(self, after=0, wait=0.0, kinds=None):
+                end = time.time() + max(0.0, wait)
+                with self.cond:
+                    while True:
+                        out = [e for e in self.events if e["n"] > after and (not kinds or e.get("kind") in kinds)]
+                        if out or time.time() >= end:
+                            return {"events": out, "last": self.seq}
+                        self.cond.wait(end - time.time())
+
+        live = FakeLive()
+
+        def fake_caller(tool, args=None):
+            if tool == "run_task":
+                threading.Timer(0.08, lambda: live.push({"kind": "confirm", "question": "Tap Send?"})).start()
+                return {"ok": True, "result": {"accepted": True, "task_number": 8, "busy": True}}
+            return {"ok": True, "result": {"busy": True, "task_number": 8, "waiting_for_user_confirm": True}}
+
+        t0 = time.time()
+        res = swype.run_and_wait("tap Send", 15, caller=fake_caller, live=live)
+        elapsed = time.time() - t0
+        self.assertTrue(res["result"]["waiting_for_user_confirm"])
+        self.assertLess(elapsed, 1.5)
+
+
 if __name__ == "__main__":
     unittest.main()
