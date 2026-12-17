@@ -171,4 +171,46 @@ class VoicePolicyTest {
         assertTrue(block.contains("android:layout_width=\"44dp\""))
         assertTrue(block.contains("android:padding=\"10dp\"")) // 44 - 2 x 10 = 24dp icon
     }
+
+    // ---------- 0.3.11: a more human voice ----------
+
+    @Test fun sentenceIsTrimmedToABreathAndFadedWithoutClicks() {
+        val rate = 22050
+        val pad = FloatArray(rate / 5)                      // 200 ms of Piper padding on each side
+        val voice = FloatArray(rate / 2) { 0.5f }           // a hard-edged 500 ms "voice"
+        val out = VoicePolicy.shapeSentence(pad + voice + pad, rate)
+        val expected = voice.size + VoicePolicy.LEAD_MS * rate / 1000 + VoicePolicy.TAIL_MS * rate / 1000
+        assertEquals(expected, out.size)
+        assertEquals(0f, out.first(), 1e-6f)                // starts at zero: no click
+        assertEquals(0f, out.last(), 1e-6f)                 // ends at zero
+        // A sentence whose voice starts / stops right at the buffer edge is faded, not cut with a click.
+        val hard = VoicePolicy.shapeSentence(voice.copyOf(), rate)
+        assertEquals(0f, hard.first(), 1e-6f)
+        assertTrue(hard[VoicePolicy.FADE_IN_MS * rate / 1000 / 2] in 0.1f..0.4f)
+        assertEquals(0.5f, hard[VoicePolicy.FADE_IN_MS * rate / 1000 + 5], 1e-6f)
+        assertEquals(0f, hard.last(), 1e-6f)
+    }
+
+    @Test fun silentOrEmptyAudioIsLeftAlone() {
+        val z = FloatArray(100)
+        assertTrue(VoicePolicy.shapeSentence(z, 22050) === z)
+        assertEquals(0, VoicePolicy.shapeSentence(FloatArray(0), 22050).size)
+    }
+
+    @Test fun voiceProsodyIsLivelierThanPiperDefaults() {
+        assertTrue(VoicePolicy.TTS_NOISE > 0.667f && VoicePolicy.TTS_NOISE < 0.85f)
+        assertTrue(VoicePolicy.TTS_NOISE_W > 0.8f && VoicePolicy.TTS_NOISE_W < 1f)
+        assertTrue(VoicePolicy.ttsSpeed("en") in 1.0f..1.12f)
+        assertTrue(VoicePolicy.ttsSpeed("es") in 1.0f..1.12f)
+        assertTrue(VoicePolicy.TARGET_PEAK in 0.88f..0.90f)
+    }
+
+    @Test fun buildBundlesTheWarmerEnglishVoice() {
+        val gradle = listOf(File("build.gradle.kts"), File("app/build.gradle.kts")).first { it.isFile && it.readText().contains("fetchVoice") }.readText()
+        assertTrue(gradle.contains("\"en\" to \"en_US-libritts_r-medium\""))
+        assertTrue(gradle.contains("\"es\" to \"es_ES-sharvard-medium\""))
+        assertFalse(gradle.contains("en_US-amy-medium\")"))
+        assertTrue(gradle.contains("versionCode = 14"))
+        assertTrue(gradle.contains("versionName = \"0.3.11\""))
+    }
 }

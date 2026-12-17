@@ -25,14 +25,18 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 private class Ripple(val x: Float, val y: Float, val at: Long)
-private class Mark(val r: Rect, val ok: Boolean, val at: Long)
+private class Trail(val sw: HumanTouch.Swipe, val at: Long)
 
 /**
  * Two layers over any app, in the Freefall style (0.3.8), both accessibility overlays (no extra permission):
  *  - a small draggable pill: one icon for what it is doing, at most a couple of words, and ■ to stop;
  *    the Confirm / Cancel gate opens under it when a risky step needs your OK,
- *  - a click-through ink layer: a box around the element it is about to use (only while that screen is
- *    still the one showing), a ripple where a tap was really sent, and ✓ only once the new screen shows it worked.
+ *  - a click-through ink layer: a soft glow around the element it is about to use (only while that screen is
+ *    still the one showing), a ripple where a tap was really sent, and a fading fingertip trail along swipes.
+ *
+ * 0.3.11 (human, not robotic): no green ✓ / red ✗ badges after each action and no hard orange frame. The glow
+ * springs in, breathes once and melts away; the ripple is two soft concentric rings; verification still happens
+ * underneath, it just isn't shown as a checklist.
  */
 class Overlay(private val svc: AccessibilityService) {
     private val main = Handler(Looper.getMainLooper())
@@ -170,8 +174,8 @@ class Overlay(private val svc: AccessibilityService) {
     fun clearTarget() { main.post { ink?.setTarget(null, 0) } }
     /** Called only after a tap was really sent. */
     fun ripple(x: Float, y: Float) { main.post { ensureInk(); ink?.addRipple(x, y) } }
-    /** Called only after a newer screen showed the action worked (or failed). */
-    fun mark(r: Rect?, ok: Boolean) { main.post { if (r != null) { ensureInk(); ink?.addMark(Rect(r), ok) } } }
+    /** A fingertip trail along a swipe (the same curve the gesture follows). */
+    fun swipe(sw: HumanTouch.Swipe) { main.post { ensureInk(); ink?.addTrail(sw) } }
 
     fun hide() {
         main.post {
@@ -272,11 +276,9 @@ class Overlay(private val svc: AccessibilityService) {
         private var fadeAt = 0L
         private var shownAt = 0L                // when the current box started fading in
         private val ripples = ArrayList<Ripple>()
-        private val marks = ArrayList<Mark>()
-        private val box = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(2).toFloat(); color = 0xFFFF8A4C.toInt() }
-        private val boxFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x1AFF8A4C }
-        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; color = 0xFFFFFFFF.toInt() }
-        private val path = Path()
+        private val trails = ArrayList<Trail>()
+        private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = ACCENT }
+        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat(); color = ACCENT }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(3).toFloat() }
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val loc = IntArray(2)
@@ -288,14 +290,23 @@ class Overlay(private val svc: AccessibilityService) {
             tgt = r; tgtSeq = seq; tgtAt = now; invalidate()
         }
         fun addRipple(x: Float, y: Float) { ripples.add(Ripple(x, y, SystemClock.uptimeMillis())); postInvalidateOnAnimation() }
-        fun addMark(r: Rect, ok: Boolean) { marks.add(Mark(r, ok, SystemClock.uptimeMillis())); postInvalidateOnAnimation() }
+        fun addTrail(sw: HumanTouch.Swipe) { trails.add(Trail(sw, SystemClock.uptimeMillis())); postInvalidateOnAnimation() }
 
-        private fun drawBox(canvas: Canvas, t: Rect, ox: Float, oy: Float, a: Float) {
-            val rr = RectF(t.left - ox - dp(4), t.top - oy - dp(4), t.right - ox + dp(4), t.bottom - oy + dp(4))
-            boxFill.alpha = (0x1A * a).toInt()
-            canvas.drawRoundRect(rr, dp(12).toFloat(), dp(12).toFloat(), boxFill)
-            box.alpha = (255 * a).toInt()
-            canvas.drawRoundRect(rr, dp(12).toFloat(), dp(12).toFloat(), box)
+        /**
+         * A soft glow instead of a frame: three feathered layers (wide faint halo -> tight warm core) and a
+         * barely-there hairline. [a] fades it, [scale] springs it in from slightly larger, like a focus pull.
+         */
+        private fun drawGlow(canvas: Canvas, t: Rect, ox: Float, oy: Float, a: Float, scale: Float) {
+            val cx = t.exactCenterX() - ox; val cy = t.exactCenterY() - oy
+            val hw = t.width() / 2f * scale + dp(4); val hh = t.height() / 2f * scale + dp(4)
+            val r = minOf(dp(16).toFloat(), minOf(hw, hh))
+            for ((grow, alpha) in GLOW_LAYERS) {
+                val g = dp(grow).toFloat()
+                glow.alpha = (alpha * a).toInt()
+                canvas.drawRoundRect(RectF(cx - hw - g, cy - hh - g, cx + hw + g, cy + hh + g), r + g, r + g, glow)
+            }
+            edge.alpha = (70 * a).toInt()
+            canvas.drawRoundRect(RectF(cx - hw, cy - hh, cx + hw, cy + hh), r, r, edge)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -309,43 +320,52 @@ class Overlay(private val svc: AccessibilityService) {
             if (t != null && (screenSeq() != tgtSeq || now - tgtAt >= 3000)) { fade = t; fadeAt = now; tgt = null }
             val cur = tgt
             if (cur != null) {
-                val a = ((now - shownAt) / FADE_IN_MS).coerceIn(0f, 1f)
-                drawBox(canvas, cur, ox, oy, a)
+                val k = ((now - shownAt) / FADE_IN_MS).coerceIn(0f, 1f)
+                val s = HumanTouch.spring(k)
+                // Springs in from 8% larger, then breathes very gently while it waits.
+                val breathe = if (k >= 1f) 0.015f * kotlin.math.sin((now - shownAt) / 260.0).toFloat() else 0f
+                drawGlow(canvas, cur, ox, oy, HumanTouch.easeOut(k), 1.08f - 0.08f * s + breathe)
                 again = true
             }
             val f = fade
             if (f != null) {
                 val k = (now - fadeAt) / FADE_OUT_MS
-                if (k >= 1f) fade = null else { drawBox(canvas, f, ox, oy, 1f - k * k); again = true }
+                if (k >= 1f) fade = null else { drawGlow(canvas, f, ox, oy, 1f - HumanTouch.easeInOut(k), 1f + 0.04f * k); again = true }
             }
             val rit = ripples.iterator()
             while (rit.hasNext()) {
                 val r = rit.next()
-                val k = ((now - r.at) / 450f).coerceIn(0f, 1f)
-                if (now - r.at >= 450) { rit.remove(); continue }
-                val e = 1f - (1f - k) * (1f - k) * (1f - k)   // cubic-out: quick start, soft landing
-                ring.color = 0xFFFF8A4C.toInt(); ring.alpha = ((1f - e) * 220).toInt()
-                ring.strokeWidth = dp(2).toFloat()
-                canvas.drawCircle(r.x - ox, r.y - oy, dp(12) + e * dp(34), ring)
-                fill.color = 0xFFFF8A4C.toInt(); fill.alpha = ((1f - e) * 90).toInt()
-                canvas.drawCircle(r.x - ox, r.y - oy, dp(9) * (1f - 0.3f * e), fill)
+                val age = now - r.at
+                if (age >= RIPPLE_MS + RING_GAP_MS) { rit.remove(); continue }
+                // Two soft concentric rings, the second a beat later, spring-eased: a touch, not a stamp.
+                for (i in 0..1) {
+                    val k = ((age - i * RING_GAP_MS) / RIPPLE_MS.toFloat()).coerceIn(0f, 1f)
+                    if (age < i * RING_GAP_MS) continue
+                    val e = HumanTouch.spring(k, damping = 5f, freq = 0.6f).coerceAtMost(1f)
+                    ring.color = ACCENT; ring.alpha = ((1f - HumanTouch.easeOut(k)) * (if (i == 0) 170 else 110)).toInt()
+                    ring.strokeWidth = dp(if (i == 0) 2 else 1).toFloat() * 1.2f
+                    canvas.drawCircle(r.x - ox, r.y - oy, dp(10) + e * dp(if (i == 0) 30 else 44), ring)
+                }
+                val k0 = (age / RIPPLE_MS.toFloat()).coerceIn(0f, 1f)
+                fill.color = ACCENT; fill.alpha = ((1f - HumanTouch.easeOut(k0)) * 70).toInt()
+                canvas.drawCircle(r.x - ox, r.y - oy, dp(14) * (1f - 0.35f * HumanTouch.easeOut(k0)), fill)
                 again = true
             }
-            val mit = marks.iterator()
-            while (mit.hasNext()) {
-                val m = mit.next()
-                val k = (now - m.at) / 900f
-                if (k >= 1f) { mit.remove(); continue }
-                val a = if (k < 0.7f) 1f else (1f - k) / 0.3f
-                val cx = m.r.exactCenterX() - ox; val cy = m.r.exactCenterY() - oy
-                fill.color = if (m.ok) GREEN else RED; fill.alpha = (a * 235).toInt()
-                canvas.drawCircle(cx, cy, dp(13).toFloat(), fill)
-                stroke.color = 0xFFFFFFFF.toInt(); stroke.alpha = (a * 255).toInt(); stroke.strokeWidth = dp(2).toFloat()
-                val u = dp(1).toFloat()
-                path.reset()
-                if (m.ok) { path.moveTo(cx - 5 * u, cy); path.lineTo(cx - 1.5f * u, cy + 3.5f * u); path.lineTo(cx + 5.5f * u, cy - 3.5f * u) }
-                else { path.moveTo(cx - 4 * u, cy - 4 * u); path.lineTo(cx + 4 * u, cy + 4 * u); path.moveTo(cx + 4 * u, cy - 4 * u); path.lineTo(cx - 4 * u, cy + 4 * u) }
-                canvas.drawPath(path, stroke)
+            val tit = trails.iterator()
+            while (tit.hasNext()) {
+                val tr = tit.next()
+                val age = now - tr.at
+                if (age >= TRAIL_MS) { tit.remove(); continue }
+                // A fingertip gliding along the swipe's curve (ease-in-out), with a short comet tail behind it.
+                val head = HumanTouch.easeInOut((age / (TRAIL_MS * 0.75f)).coerceIn(0f, 1f))
+                val fadeK = ((age - TRAIL_MS * 0.6f) / (TRAIL_MS * 0.4f)).coerceIn(0f, 1f)
+                for (j in 0 until 8) {
+                    val t = (head - j * 0.035f).coerceAtLeast(0f)
+                    val (x, y) = tr.sw.at(t)
+                    fill.color = ACCENT
+                    fill.alpha = ((1f - fadeK) * (1f - j / 8f) * 120).toInt()
+                    canvas.drawCircle(x - ox, y - oy, dp(12) * (1f - j * 0.08f), fill)
+                }
                 again = true
             }
             if (again) postInvalidateOnAnimation()
@@ -354,10 +374,14 @@ class Overlay(private val svc: AccessibilityService) {
 }
 
 
-private const val GREEN = 0xFF16A34A.toInt()
-private const val RED = 0xFFDC2626.toInt()
-private const val FADE_IN_MS = 180f
-private const val FADE_OUT_MS = 260f
+private const val ACCENT = 0xFFFF8A4C.toInt()
+/** Glow layers: (how far out in dp, alpha). Wide and faint outside, warm and close inside. */
+private val GLOW_LAYERS = listOf(14 to 14, 8 to 22, 3 to 34)
+private const val FADE_IN_MS = 220f
+private const val FADE_OUT_MS = 340f
+private const val RIPPLE_MS = 520L
+private const val RING_GAP_MS = 90L
+private const val TRAIL_MS = 560L
 
 /**
  * One small line icon for the pill, drawn on a 24 x 24 grid. The callers (LiveLoop, Runner, the call screen)
@@ -407,8 +431,9 @@ internal class GlyphView(c: Context) : View(c) {
             "play" -> { path.reset(); path.moveTo(8f, 5f); path.lineTo(19f, 12f); path.lineTo(8f, 19f); path.close(); c.drawPath(path, f) }
             "next" -> { line(c, 4f, 12f, 19f, 12f); poly(c, 13f, 6f, 19f, 12f, 13f, 18f) }
             "warn" -> { poly(c, 12f, 4f, 21f, 19.5f, 3f, 19.5f, 12f, 4f); line(c, 12f, 10f, 12f, 14f); c.drawPoint(12f, 17f, p) }
-            "ok" -> { p.color = GREEN; poly(c, 5f, 12.5f, 10f, 17.5f, 19f, 7f) }
-            "fail" -> { p.color = RED; line(c, 6.5f, 6.5f, 17.5f, 17.5f); line(c, 17.5f, 6.5f, 6.5f, 17.5f) }
+            // 0.3.11: no green check / red cross in the pill either; finished is a calm dot, a problem a soft warning.
+            "ok" -> c.drawCircle(12f, 12f, 4f, f)
+            "fail" -> { poly(c, 12f, 4f, 21f, 19.5f, 3f, 19.5f, 12f, 4f); line(c, 12f, 10f, 12f, 14f); c.drawPoint(12f, 17f, p) }
             else -> c.drawCircle(12f, 12f, 4f, f)
         }
     }

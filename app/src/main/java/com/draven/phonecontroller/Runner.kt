@@ -93,7 +93,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         StepLog.add("✗ " + msg)
         result = "✗ " + msg
         state.status = TaskStatus.FAILED
-        svc.overlay.act("✗", msg.take(22))
+        svc.overlay.act("⚠", msg.take(22))
     }
 
     private fun checkpoint() {
@@ -240,7 +240,8 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                 target = findLive(s.label) ?: return Sent.Error("Can't see \"" + s.label + "\" on the screen")
                 risky = Safety.riskReason(target.safetyText()) != null
                 svc.overlay.target(target.bounds, svc.watch.seq)
-                pause(220)
+                // A short glance at the target (the glow springs in), not a fixed robotic wait.
+                pause(HumanTouch.ACTION_LEAD_MS)
                 if (!gateTap(target)) return Sent.Cancelled
             }
             is Step.Type -> {
@@ -284,14 +285,13 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             else -> null
         }
         svc.overlay.clearTarget()
-        if (sentOk != null) { svc.overlay.mark(target?.bounds, false); return Sent.Error(sentOk) }
+        if (sentOk != null) return Sent.Error(sentOk)
         rec.sent = true
         settle(seq0, if (s is Step.Search || s is Step.Open) 3500 else LiveLoop.VERIFY_MS)
         val after = svc.watch.sig()
         val v = LiveLoop.verify(expect, before, after, actionAt)
         if (v == Verdict.VERIFIED) {
             rec.verified = true
-            svc.overlay.mark(target?.bounds, true)
             if (s is Step.Open) StepLog.add("  opened " + s.app + " (in front: " + after.pkg + ")")
             return Sent.Verified
         }

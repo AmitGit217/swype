@@ -24,7 +24,7 @@ class MiniCallTest {
     }
 
     @Test fun smallTalkStaysLocal() {
-        assertEquals("Hi, I'm here.", MiniCall.smallTalk("hello", "Mini Jarvis", "Jarvis"))
+        assertEquals("Hey! I'm here.", MiniCall.smallTalk("hello", "Mini Jarvis", "Jarvis"))
         assertTrue(MiniCall.smallTalk("who are you", "Mini Jarvis", "Jarvis")!!.contains("Mini Jarvis"))
         assertNull(MiniCall.smallTalk("open chrome", "Mini Jarvis", "Jarvis"))
     }

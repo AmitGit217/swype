@@ -575,9 +575,20 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         startCallTask(task)
     }
 
+    /** Turns the varied human phrases ([HumanTouch]) so the same words don't repeat back to back. */
+    private var humanN = 0
+    private fun talkLang() = heardLang.ifBlank { if (Locale.getDefault().language == "es") "es" else "en" }
+
+    /** Speaks [said] after what is being said now (the quick cue), or on its own if the voice is quiet. */
+    private fun sayAfter(said: String, lang: String) {
+        if (speakingText.isNotEmpty() && mouth.speaking) sayMore(said, lang) else speak(said, lang) { listen() }
+    }
+
     /**
-     * Starts a phone task and keeps the conversation open while it runs: no "working" speech, the microphone
-     * stays on, and you can stop or correct it at any time. Only the final result is spoken.
+     * Starts a phone task and keeps the conversation open while it runs. 0.3.11: a job that takes a moment
+     * (several steps, opening or searching) gets a quick, varied cue at once ("On it.", "Voy.") so there is no
+     * dead air, never a step-by-step readout; the end is said like a person ("There you go.", "Listo.").
+     * You can stop or correct it at any time.
      */
     private fun startCallTask(task: String) {
         val svc = ControllerService.instance ?: return
@@ -587,7 +598,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         val number = svc.taskCount
         callTask = number
         state("Working")
-        listen()
+        val lang = talkLang()
+        if (HumanTouch.wantsAck(Planner.plan(task))) speak(HumanTouch.ack(lang, humanN++), lang) { listen() } else listen()
         Thread({
             val start = System.currentTimeMillis()
             Thread.sleep(120)
@@ -598,12 +610,13 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             val said = if (readOnly && result.startsWith("✓")) {
                 val screen = try { PhoneActions(svc).readScreen() } catch (_: Exception) { "" }
                 if (screen.isBlank()) "I can't read anything on the screen." else "The screen says: " + screen.replace("\n", ", ").take(300)
-            } else MiniCall.reply("running", result, bot(), connected)
+            } else MiniCall.reply("running", result, bot(), connected, lang, humanN++)
             main.post {
                 if (ended || callTask != number) return@post
                 callTask = -1
                 partialTask = null
-                speak(said) { listen() }
+                talk.noteReply(said)
+                sayAfter(said, lang)
             }
         }, "mini-call-wait").start()
     }
@@ -617,7 +630,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         callTask = -1; partialTask = null
         addLine("You", lastPartial)
         stopListening()
-        speak(if (heardLang == "es" || (heardLang.isEmpty() && Locale.getDefault().language == "es")) "Parado." else "Stopped.") { listen() }
+        speak(if (talkLang() == "es") "Vale, paro." else "Okay, stopped.") { listen() }
     }
 
     /** You spoke while a task runs: stop, or change course (old steps dropped). Questions are answered and it keeps going. */
@@ -666,8 +679,9 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             val start = System.currentTimeMillis()
             while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < 180_000) Thread.sleep(60)
             if (svc.taskCount != number) return@Thread
-            val said = MiniCall.reply("running", svc.lastResult, bot(), false)
-            main.post { if (!ended && callTask == number) { callTask = -1; speak(said) { listen() } } }
+            val lang = talkLang()
+            val said = MiniCall.reply("running", svc.lastResult, bot(), false, lang, humanN++)
+            main.post { if (!ended && callTask == number) { callTask = -1; talk.noteReply(said); sayAfter(said, lang) } }
         }, "mini-call-wait").start()
     }
 
@@ -692,7 +706,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             val svc = ControllerService.instance
             if (svc == null) { speak(MiniCall.reply("no_controller", "", bot(), false)) { listen() }; return }
             val outcome = svc.mini.askOnPhone("open " + out.arg, "call")
-            speak(if (outcome == "running") (if (es) "Abriendo " else "Opening ") + out.arg + "." else MiniCall.reply(outcome, "", bot(), false, out.lang), out.lang) { listen() }
+            speak(if (outcome == "running") HumanTouch.opening(out.arg, out.lang, humanN++) else MiniCall.reply(outcome, "", bot(), false, out.lang), out.lang) { listen() }
             return
         }
         speak(if (es) "No pude hacer eso." else "I couldn't do that.") { listen() }
@@ -729,6 +743,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
                     main.post {
                         if (ended || turn != myTurn) return@post
                         busyTurn = false
+                        if (spoke && d is ModelActions.Decision.Say) talk.noteReply(d.text)
                         if (!spoke) decided(text, lang, d, out.say)
                     }
                 })
@@ -753,9 +768,9 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             }
             is ModelActions.Decision.Big -> sendBig(d.task.ifBlank { text }, lang)
             is ModelActions.Decision.Screen -> answerScreen(lang)
-            is ModelActions.Decision.Say -> speak(d.text, lang) { listen() }
+            is ModelActions.Decision.Say -> { talk.noteReply(d.text); speak(d.text, lang) { listen() } }
             null -> if (ruleSay.isNotBlank()) speak(ruleSay, lang) { listen() } else if (aiConnected()) sendBig(text, lang)
-                else speak(if (es) "¿Quieres que abra una app, deslice o busque algo?" else "Do you want me to open an app, scroll, or search?", lang) { listen() }
+                else speak(if (es) "Mmm, no te pillé. ¿Abro algo o lo busco?" else "Hmm, didn't catch that. Want me to open something or look it up?", lang) { listen() }
         }
     }
 

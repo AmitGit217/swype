@@ -190,4 +190,24 @@ class MiniTalkTest {
         assertEquals("search", yes.action)
         assertEquals("do you know where I am", yes.arg)
     }
+
+    // ---------- 0.3.11: the conversation keeps its thread ----------
+
+    @Test fun keepsASlidingWindowOfRecentTurns() {
+        val t = MiniTalk()
+        for (i in 1..12) t.respond("how are you number " + i, "Mini Draven", "Draven", false)
+        val h = t.history()
+        assertEquals(MiniTalk.MAX_TURNS, h.size)
+        assertTrue(MiniTalk.MAX_TURNS in 6..8)
+        assertTrue(h.last().startsWith("how are you number 12"))
+        assertFalse(h.any { it.startsWith("how are you number 1 ") })
+    }
+
+    @Test fun remembersWhatWasReallySaidBack() {
+        val t = MiniTalk()
+        t.respond("open WhatsApp", "Mini Draven", "Draven", true)
+        t.noteReply("There you go.")
+        assertEquals("open WhatsApp -> There you go.", t.history().last())
+        MiniTalk().noteReply("nothing to attach to")     // no turn yet: harmless
+    }
 }

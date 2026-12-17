@@ -113,7 +113,7 @@ class PhoneActions(private val svc: ControllerService) {
     fun tapAt(x: Float, y: Float): Boolean {
         val p = Path()
         p.moveTo(x, y)
-        val ok = gesture(GestureDescription.StrokeDescription(p, 0, 60))
+        val ok = gesture(GestureDescription.StrokeDescription(p, 0, HumanTouch.TAP_MS))
         if (ok) svc.overlay.ripple(x, y)
         return ok
     }
@@ -155,18 +155,24 @@ class PhoneActions(private val svc: ControllerService) {
         return f.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
+    /**
+     * Scrolls like a thumb (0.3.11): a curved flick inside the list that is really there (or the screen), with a
+     * fingertip trail on the overlay, so the content glides and flings the way it does under a real finger.
+     * The accessibility scroll action (an instant page jump) is now only the fallback.
+     */
     fun scroll(down: Boolean): Boolean {
         val s = snapshot().filter { it.scrollable }.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
-        val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        if (s != null && s.node.performAction(action)) return true
         val dm = svc.resources.displayMetrics
-        val x = dm.widthPixels / 2f
-        val low = dm.heightPixels * 0.72f
-        val high = dm.heightPixels * 0.30f
+        val area = s?.bounds?.takeIf { it.width() > dm.widthPixels / 3 && it.height() > dm.heightPixels / 4 }
+        val sw = if (area != null) HumanTouch.swipe(down, area.left.toFloat(), area.top.toFloat(), area.right.toFloat(), area.bottom.toFloat())
+            else HumanTouch.swipe(down, 0f, dm.heightPixels * 0.05f, dm.widthPixels.toFloat(), dm.heightPixels * 0.95f)
         val p = Path()
-        p.moveTo(x, if (down) low else high)
-        p.lineTo(x, if (down) high else low)
-        return gesture(GestureDescription.StrokeDescription(p, 0, 350))
+        p.moveTo(sw.x0, sw.y0)
+        p.quadTo(sw.cx, sw.cy, sw.x1, sw.y1)
+        svc.overlay.swipe(sw)
+        if (gesture(GestureDescription.StrokeDescription(p, 0, HumanTouch.SWIPE_MS))) return true
+        val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        return s != null && s.node.performAction(action)
     }
 
     fun back() = svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)

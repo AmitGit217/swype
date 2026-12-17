@@ -127,12 +127,13 @@ class Mouth(private val ctx: Context) {
             val tts = VoiceModels.voice(ctx, l)
             if (tts == null) { problem("neural voice not loaded: " + VoiceModels.error); toFallback(g, s, l); continue }
             try {
-                val out = tts.generate(s, VoiceModels.speaker(l), if (l == "es") 1.05f else 1.0f)
+                val out = tts.generate(s, VoiceModels.speaker(l), VoicePolicy.ttsSpeed(l))
                 if (g != gen) continue
                 if (VoicePolicy.isSilent(out.samples)) { problem("neural voice gave silence for: " + s.take(30)); toFallback(g, s, l); continue }
                 val rate = if (out.sampleRate > 0) out.sampleRate else tts.sampleRate()
                 engine = "neural"
-                audio.put(Triple(g, out.samples, rate))
+                // 0.3.11: natural breath-sized gaps between sentences and click-free edges.
+                audio.put(Triple(g, VoicePolicy.shapeSentence(out.samples, rate), rate))
             } catch (t: Throwable) {
                 problem("neural voice failed", t)
                 toFallback(g, s, l)

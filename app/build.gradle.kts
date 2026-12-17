@@ -19,8 +19,8 @@ android {
         applicationId = "com.draven.phonecontroller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "0.3.10"
+        versionCode = 14
+        versionName = "0.3.11"
         // Phones are arm64; leaving out x86_64 keeps the LiteRT-LM runtime from doubling the download.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -64,7 +64,9 @@ dependencies {
 // ---------- Offline voice (0.3.9) ----------
 // Free, open-source models fetched once at build time into app/src/main/assets/voice (kept out of git):
 //  - Silero VAD (MIT), Whisper base multilingual int8 (MIT) for speech-to-text in English and Spanish,
-//  - Piper voices (VITS, int8): en_US amy (medium) and es_ES sharvard (medium, female speaker),
+//  - Piper voices (VITS, int8): en_US libritts_r (medium, speaker 0: warmer and more expressive than amy,
+//    CC BY 4.0 data, 0.3.11) and
+//    es_ES sharvard (medium, female speaker),
 //  - espeak-ng phoneme data for Piper (GPL-3.0 data files, zipped, copied to app storage on first use),
 //  - the sherpa-onnx Android library (Apache 2.0, onnxruntime statically linked) into app/libs.
 // Downloads are cached in .voice-cache/ at the repo root.
@@ -114,7 +116,7 @@ val fetchVoice by tasks.registering {
         // Both Piper archives carry the same espeak-ng-data; one copy is zipped for the app.
         val espeak = File(temporaryDir, "espeak-ng-data")
         espeak.deleteRecursively()
-        for ((lang, voice) in listOf("en" to "en_US-amy-medium", "es" to "es_ES-sharvard-medium")) {
+        for ((lang, voice) in listOf("en" to "en_US-libritts_r-medium", "es" to "es_ES-sharvard-medium")) {
             untar("vits-piper-$voice-int8.tar.bz2", "$releases/tts-models/vits-piper-$voice-int8.tar.bz2") { p ->
                 val rel = p.substringAfter('/')
                 when {
@@ -133,7 +135,7 @@ val fetchVoice by tasks.registering {
                 zip.closeEntry()
             }
         }
-        stamp.writeText("sherpa-onnx $sherpaVersion; whisper-base int8; piper amy/sharvard int8; silero vad\n")
+        stamp.writeText("sherpa-onnx $sherpaVersion; whisper-base int8; piper libritts_r/sharvard int8; silero vad\n")
     }
 }
 tasks.named("preBuild") { dependsOn(fetchVoice) }

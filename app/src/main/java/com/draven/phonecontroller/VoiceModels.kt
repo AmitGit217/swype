@@ -21,7 +21,8 @@ import java.util.zip.ZipInputStream
  * run by sherpa-onnx on the phone's CPU. Nothing is downloaded at run time and no cloud service is used:
  *  - Silero VAD: hears when speech starts and stops (barge-in, end of turn),
  *  - Whisper base (multilingual, int8): speech to text in English and Spanish, language detected per turn,
- *  - Piper voices (VITS, int8): en_US "amy" and es_ES "sharvard" (female speaker) for the spoken replies.
+ *  - Piper voices (VITS, int8): en_US "libritts_r" speaker 0 (0.3.11, replaces the flatter "amy") and es_ES "sharvard"
+ *    (female speaker) for the spoken replies, with livelier prosody ([VoicePolicy.TTS_NOISE] / [VoicePolicy.TTS_NOISE_W]).
  * Piper needs the espeak-ng phoneme data as real files, so that zip is unpacked once into app storage.
  * Engines are created once per process and shared by the call screen and the wake-name service.
  */
@@ -117,7 +118,7 @@ object VoiceModels {
                 model = OfflineTtsModelConfig(
                     vits = OfflineTtsVitsModelConfig(
                         model = "$DIR/tts-$l/model.onnx", tokens = "$DIR/tts-$l/tokens.txt", dataDir = data.absolutePath,
-                        noiseScale = 0.667f, noiseScaleW = 0.8f, lengthScale = 1.0f,
+                        noiseScale = VoicePolicy.TTS_NOISE, noiseScaleW = VoicePolicy.TTS_NOISE_W, lengthScale = 1.0f,
                     ),
                     numThreads = threads(), debug = false, provider = "cpu",
                 ),
@@ -127,7 +128,7 @@ object VoiceModels {
         } catch (t: Throwable) { error = "voice: " + (t.message ?: t.javaClass.simpleName).take(60); null }
     }
 
-    /** Piper speaker id: the Spanish model has two speakers, 1 is the female voice that matches "amy". */
+    /** Piper speaker id: the Spanish model has two speakers, 1 is the female voice that matches the English one. */
     fun speaker(lang: String) = if (lang == "es") 1 else 0
 
     private fun threads() = Runtime.getRuntime().availableProcessors().let { if (it >= 8) 4 else 2 }

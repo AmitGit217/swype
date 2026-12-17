@@ -31,6 +31,40 @@ object VoicePolicy {
     }
 
     /** Empty or near-silent audio from the neural voice: nothing would be heard. */
+    // ---------- 0.3.11: a more human voice ----------
+
+    /** Piper prosody: a bit more pitch and timing variation than the defaults (0.667 / 0.8), so it isn't monotone. */
+    const val TTS_NOISE = 0.72f
+    const val TTS_NOISE_W = 0.85f
+    /** Conversational pace: a touch quicker than read-aloud speed. */
+    fun ttsSpeed(lang: String): Float = if (lang == "es") 1.08f else 1.05f
+    /** Silence kept before / after each sentence (Piper pads ~50-180 ms on each side; joined, that is dead air). */
+    const val LEAD_MS = 40
+    const val TAIL_MS = 110
+    /** Short fades so a sentence never starts or stops with a click. */
+    const val FADE_IN_MS = 6
+    const val FADE_OUT_MS = 8
+    const val EDGE_THRESHOLD = 0.01f
+
+    /**
+     * Trims a synthesized sentence to [LEAD_MS] of silence before the voice and [TAIL_MS] after it (a natural
+     * breath between sentences, not a long robotic pause) and fades its edges in / out. Silent input is returned as is.
+     */
+    fun shapeSentence(samples: FloatArray, rate: Int): FloatArray {
+        if (samples.isEmpty() || rate <= 0) return samples
+        var first = -1; var last = -1
+        for (i in samples.indices) if (abs(samples[i]) > EDGE_THRESHOLD) { if (first < 0) first = i; last = i }
+        if (first < 0) return samples
+        val from = (first - LEAD_MS * rate / 1000).coerceAtLeast(0)
+        val to = (last + 1 + TAIL_MS * rate / 1000).coerceAtMost(samples.size)
+        val out = samples.copyOfRange(from, to)
+        val fi = minOf(FADE_IN_MS * rate / 1000, out.size / 2)
+        val fo = minOf(FADE_OUT_MS * rate / 1000, out.size / 2)
+        for (i in 0 until fi) out[i] *= i.toFloat() / fi
+        for (i in 0 until fo) out[out.size - 1 - i] *= i.toFloat() / fo
+        return out
+    }
+
     fun isSilent(samples: FloatArray?): Boolean = samples == null || samples.isEmpty() || peak(samples) < SILENT_PEAK
 
     /** Gain that brings the sentence's peak to [TARGET_PEAK] (never below 1, never above [MAX_GAIN]). */

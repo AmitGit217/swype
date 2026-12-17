@@ -43,6 +43,15 @@ class MiniTalk(private val seed: Int = 0) {
 
     fun history(): List<String> = turns.map { it.user + " -> " + it.reply }
 
+    /**
+     * What was really said back for the last turn (the model's answer, or how a phone task ended), so follow-ups
+     * like "why?", "now scroll down" or "actually send it to Mom" have the full thread (0.3.11).
+     */
+    fun noteReply(reply: String) {
+        val last = turns.removeLastOrNull() ?: return
+        turns.addLast(last.copy(reply = reply.take(200)))
+    }
+
     // ---------- language ----------
 
     private val ES = setOf("hola", "qué", "que", "cómo", "como", "estás", "estas", "eres", "quién", "quien", "gracias",
@@ -114,7 +123,7 @@ class MiniTalk(private val seed: Int = 0) {
 
     private fun remember(user: String, kind: Kind, intent: String, reply: String) {
         turns.addLast(Turn(user, kind, intent, reply))
-        while (turns.size > 6) turns.removeFirst()
+        while (turns.size > MAX_TURNS) turns.removeFirst()
     }
 
     private fun chat(user: String, intent: String, lang: String, reply: String): Out {
@@ -384,6 +393,8 @@ class MiniTalk(private val seed: Int = 0) {
     }
 
     companion object {
+        /** Exchanges kept for this call (a sliding window, oldest dropped first). */
+        const val MAX_TURNS = 8
         private val BIG_WORDS = setOf(
             "research", "summarize", "summarise", "summary", "translate", "explain", "analyze", "analyse", "analysis", "plan",
             "draft", "compose", "essay", "article", "email", "emails", "report", "recommend", "recommendation", "compare",

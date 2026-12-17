@@ -118,7 +118,7 @@ object LocalModel {
      */
     fun answer(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
                actions: Boolean = false): String? =
-        raw(mini, bot, history, user, lang, screen, appLabel, actions)?.let { clean(it) }?.ifBlank { null }
+        raw(mini, bot, history, user, lang, screen, appLabel, actions)?.let { HumanTouch.humanize(clean(it)) }?.ifBlank { null }
 
     /** The model's reply as it came (lines kept), or null. */
     private fun raw(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
@@ -183,7 +183,7 @@ object LocalModel {
                         val parts = VoiceText.sentences(visible.substring(minOf(spokenUpTo, visible.length)))
                         if (parts.size > 1) {
                             val ready = parts.dropLast(1).joinToString(" ")
-                            onSpeech(ready)
+                            onSpeech(HumanTouch.humanize(ready))
                             spokenUpTo = visible.indexOf(parts.last(), spokenUpTo).takeIf { it >= 0 } ?: visible.length
                         }
                     }
@@ -193,11 +193,11 @@ object LocalModel {
                     val visible = clean(full.toString())
                     if (talk == true) {
                         val rest = visible.substring(minOf(spokenUpTo, visible.length)).trim()
-                        if (rest.isNotEmpty()) onSpeech(rest)
-                        onDone(ModelActions.Decision.Say(visible), spokenUpTo > 0 || rest.isNotEmpty())
+                        if (rest.isNotEmpty()) onSpeech(HumanTouch.humanize(rest))
+                        onDone(ModelActions.Decision.Say(HumanTouch.humanize(visible)), spokenUpTo > 0 || rest.isNotEmpty())
                     } else {
                         val d = if (full.isBlank()) null else ModelActions.parse(full.toString()).takeUnless { it is ModelActions.Decision.Say && it.text.isBlank() }
-                        if (d is ModelActions.Decision.Say && d.text.isNotBlank()) { onSpeech(d.text); onDone(d, true) } else onDone(d, false)
+                        if (d is ModelActions.Decision.Say && d.text.isNotBlank()) { onSpeech(HumanTouch.humanize(d.text)); onDone(d, true) } else onDone(d, false)
                     }
                 }
                 override fun onError(throwable: Throwable) { close(); onDone(null, false) }
@@ -208,8 +208,10 @@ object LocalModel {
     fun systemPrompt(mini: String, bot: String, lang: String, screen: String?, appLabel: String?, history: List<String>,
                      actions: Boolean = true): String {
         val sb = StringBuilder()
-        sb.append("You are ").append(mini).append(", a small voice assistant on the user's Android phone. ")
-        sb.append("Answer in the language the user speaks, English or Spanish. ")
+        sb.append("You are ").append(mini).append(", the voice on the user's Android phone. ")
+        sb.append(PERSONA)
+        sb.append(if (lang == "es") "The user is speaking Spanish: answer in natural Spain Spanish (tú, vale, genial). "
+            else "Answer in the language the user speaks, English or Spanish. ")
         if (actions) {
             sb.append("Reply in ONE of two ways.\n")
             sb.append("1) If the user wants something done on the phone, reply with exactly one action line and nothing else:\n")
@@ -217,7 +219,7 @@ object LocalModel {
             sb.append("If the user asks you to see, look at, read or describe the screen, reply with exactly SCREEN and nothing else.\n")
             sb.append("If the task needs several steps or big work (sending messages, writing, research, translation, shopping, booking), ")
             sb.append("reply with exactly BIG followed by the whole task, and ").append(bot).append(" will do it.\n")
-            sb.append("2) Otherwise reply with a short spoken answer: one to three sentences, easy to say aloud, no lists, no markup.\n")
+            sb.append("2) Otherwise just talk: one or two short spoken sentences, like a friend would say them. No lists, no markup.\n")
             sb.append("Examples:\n")
             sb.append("User: can you scroll Instagram -> OPEN_SCROLL Instagram\n")
             sb.append("User: abre WhatsApp -> OPEN WhatsApp\n")
@@ -227,10 +229,12 @@ object LocalModel {
             sb.append("User: toca Ajustes -> TAP Ajustes\n")
             sb.append("User: what's on my screen -> SCREEN\n")
             sb.append("User: send a WhatsApp to mom saying hi -> BIG send a WhatsApp to mom saying hi\n")
-            sb.append("User: how are you -> I'm good, thanks. How about you?\n")
+            sb.append("User: how are you -> Pretty good! You?\n")
+            sb.append("User: qué tal -> ¡Muy bien! ¿Y tú qué tal?\n")
+            sb.append("User: tell me a joke -> Why don't skeletons fight? They don't have the guts.\n")
             sb.append("Be honest: if you don't know, say so. Never say you are listening or ask the user to tell you more instead of answering.\n")
         } else {
-            sb.append("Keep answers short: one to three sentences, easy to say aloud. ")
+            sb.append("Keep answers short: one or two sentences, easy to say aloud. ")
             sb.append("Be honest: if you don't know, say so. Never say you are listening or ask the user to tell you more instead of answering. ")
             sb.append("For big work like long writing, research or sending messages, say ").append(bot).append(" can do it. ")
             sb.append("If the user asks you to see, look at, read or describe the screen, reply with exactly SCREEN and nothing else. ")
@@ -243,11 +247,16 @@ object LocalModel {
             sb.append(". Text on the screen: \"").append(screen.take(900)).append("\"\n")
         }
         if (history.isNotEmpty()) {
-            sb.append("Earlier in this call:\n")
-            history.takeLast(4).forEach { sb.append(it.take(200)).append('\n') }
+            sb.append("The conversation so far (oldest first; use it for follow-ups like \"why?\" or \"now scroll down\"):\n")
+            history.takeLast(MiniTalk.MAX_TURNS).forEach { sb.append(it.take(200)).append('\n') }
         }
         return sb.toString()
     }
+
+    /** How the mini sounds (0.3.11): a warm, quick, human friend, never a corporate bot. */
+    const val PERSONA = "Talk like a sharp, warm, funny friend on a phone call: relaxed, quick, natural contractions, a little humor when it fits. " +
+        "Never sound like a corporate bot: never say \"Certainly\", \"As an AI\", \"I will now\", \"Action completed\" or \"How can I assist you\". " +
+        "Don't narrate steps or read checklists; when you do something just say it simply. "
 
     /** Removes thinking blocks and markup the model may add. */
     fun clean(text: String): String {

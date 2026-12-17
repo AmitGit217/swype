@@ -29,16 +29,16 @@ object MiniCall {
         val w = words(text).toSet()
         return when {
             t.isEmpty() -> null
-            w.any { it in setOf("hello", "hi", "hola", "hey") } && w.size <= 3 -> "Hi, I'm here."
+            w.any { it in setOf("hello", "hi", "hola", "hey") } && w.size <= 3 -> "Hey! I'm here."
             t.contains("how are you") || t.contains("cómo estás") || t.contains("como estas") || t.contains("qué tal") || t.contains("que tal") ->
-                "I'm good, ready. What should I do?"
+                "I'm good! What are we doing?"
             t.contains("who are you") || t.contains("your name") || t.contains("quién eres") || t.contains("quien eres") || t.contains("cómo te llamas") ->
                 "I'm " + mini + ". I live on this phone and do small things myself. For big things I call " + bot + "."
-            t.contains("thank") || w.any { it in setOf("gracias") } -> "You're welcome."
+            t.contains("thank") || w.any { it in setOf("gracias") } -> "Anytime."
             t.contains("what can you do") || t.contains("qué puedes hacer") || t.contains("que puedes hacer") ->
                 "I can tap, type, scroll, go back or home, open apps, read the screen, and run skills " + bot + " taught me."
             t.contains("instructions") || t.contains("instrucciones") || t.contains("your profile") -> "PROFILE"
-            t in setOf("are you there", "estás ahí", "estas ahi", "me oyes") -> "Yes, I'm here."
+            t in setOf("are you there", "estás ahí", "estas ahi", "me oyes") -> "Yep, right here."
             else -> null
         }
     }
@@ -74,14 +74,9 @@ object MiniCall {
     }
 
     /** Short spoken reply for what the mini did with a request. */
-    fun reply(outcome: String, result: String, bot: String, connected: Boolean, lang: String = "en"): String = when (outcome) {
-        "running" -> {
-            val r = result.replace(Regex("^[^\\p{L}\\p{N}]+"), "").trim()
-            when {
-                result.startsWith("✓") || r.isBlank() -> "Done."
-                else -> r.take(160)
-            }
-        }
+    fun reply(outcome: String, result: String, bot: String, connected: Boolean, lang: String = "en", n: Int = 0): String = when (outcome) {
+        // Said like a person (0.3.11): varied "done", failures in plain words, never symbols or log text.
+        "running" -> HumanTouch.sayResult(result, lang, n)
         "busy" -> "I'm busy with another task. Try again in a moment."
         "for_bot" -> if (lang == "es") {
                 if (connected) "Eso es algo grande, así que se lo mandé a " + bot + "."
