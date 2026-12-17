@@ -273,6 +273,28 @@ class PhoneActions(private val svc: ControllerService) {
         return "Couldn't open the browser"
     }
 
+    /**
+     * Opens a search inside an app through its direct link (YouTube, Spotify, Maps, Play Store, Amazon, Netflix...).
+     * Returns null when it was opened, else why not (then the caller opens the app and uses its Search box).
+     */
+    fun appSearchDirect(app: String, query: String): String? {
+        val t = AppSearch.direct(app, query) ?: return "No direct search for " + app
+        val view = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(t.uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val tries = ArrayList<Intent>()
+        if (t.pkg != null) tries.add(Intent(view).setPackage(t.pkg))
+        // A web link still works in the browser when the app isn't installed; app-only schemes (spotify:, market:) don't.
+        if (t.pkg == null || t.uri.startsWith("http") || t.uri.startsWith("geo:")) tries.add(view)
+        for (i in tries) try { svc.startActivity(i); return null } catch (_: Exception) { }
+        return "Couldn't open " + app + " search"
+    }
+
+    /** The search button or box on the screen, in English or Spanish (also an icon described as "Search"). */
+    fun findSearchBox(els: List<UiElement> = snapshot()): UiElement? {
+        els.firstOrNull { it.editable && listOf(it.hint, it.text, it.desc).any { l -> AppSearch.SEARCH_LABELS.any { s -> l.startsWith(s, true) } } }?.let { return it }
+        for (l in AppSearch.SEARCH_LABELS) find(l, els)?.let { return it }
+        return els.firstOrNull { it.id.substringAfterLast('/').contains("search", true) && (it.clickable || it.editable) }
+    }
+
     /** Presses the keyboard's action key (Send / Search / Go) in the focused field. Android 11+. */
     fun enter(): Boolean {
         if (android.os.Build.VERSION.SDK_INT < 30) return false

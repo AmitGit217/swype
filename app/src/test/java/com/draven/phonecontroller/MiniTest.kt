@@ -30,7 +30,7 @@ class MiniTest {
             override val label = "on-device-model"
             override fun plan(task: String, skills: List<Skill>) = MiniPlan.Run("open Maps", label)
         }
-        val p = MiniBrains.plan("take me home", emptyList(), listOf(RuleBrain, fake))
+        val p = MiniBrains.plan("plan my weekend trip", emptyList(), listOf(RuleBrain, fake))
         assertEquals(MiniPlan.Run("open Maps", "on-device-model"), p)
     }
 

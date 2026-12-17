@@ -15,7 +15,8 @@ Android requires that one grant. Don't ask them for a pair code or a remote-cont
 1. Run the MCP server: `python3 tools/swype.py mcp`. It holds the live session open.
 2. **Already paired** (`~/.config/swype/pair.json` exists): call `swype_ping`, then `swype_watch`. Never print the pair code.
 3. **New phone:** the person taps *Send to your agent* in Swype and forwards you a note with a `swype://pair?…&from=phone` link. Call `swype_pair_join` with that link (or `python3 tools/swype.py pair-join "<link>"`) while Swype is open. Done.
-   Alternative: `swype_pair_link` gives you a link to send them. They tap it once.
+   **Or one scan / one tap (any AI: Claude, ChatGPT, Grok, Cursor...):** call `swype_pair_link` (optional `bot`, `png_path`). It returns `link`, `qr_png` (a QR image of the link), and `qr_text` (the same QR as text). Show the QR or send the link. The person scans it with the phone camera or taps it, then taps *Connect* once in Swype (it names you and asks, so a stray link can't take over the phone). Pairing finishes in the background (10 min, one use) and is saved to `pair.json`. If they copy the link on the phone instead, Swype picks it up from the clipboard.
+   Without MCP: `python3 tools/swype.py pair-link --bot "<your name>" --qr --png /tmp/swype-qr.png` prints the link and a terminal QR, writes the PNG, then waits and saves. `swype.py qr "<text>" [--png PATH]` turns any text into a QR. No extra packages needed.
 4. Put your own name in `pair.json` (`"bot": "<your name>"`) or set `SWYPE_BOT_NAME`. The phone learns it from every request. It becomes the wake name and the name of your small on-phone version ("Mini <your name>").
 
 ## Live view

@@ -10,6 +10,16 @@ Swype lets the AI you already talk to see and use your Android phone, the way Fr
 
 **Connecting an agent? Send it [CONNECT.md](CONNECT.md).** It explains the setup, so you don't have to.
 
+Version `0.3.9`: **a live voice agent for the phone, fully offline, any AI.**
+
+- **Talks like a call.** One always-open microphone stream (voice-call source, the phone's echo canceller and noise suppressor), [Silero VAD](https://github.com/snakers4/silero-vad) and [Whisper](https://github.com/openai/whisper) base (English + Spanish, language detected each turn) hear you; [Piper](https://github.com/rhasspy/piper) neural voices answer sentence by sentence. Start talking and its voice stops at once (barge-in); if it was only noise it carries on. All run on the phone by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx); Android's own recognizer and TTS are used only if the neural engine can't load.
+- **Natural commands.** "Can you scroll Instagram", "scroll en Instagram", "open WhatsApp and scroll", "abre WhatsApp", "go back", "search for flamenco on YouTube" run offline. The bundled Qwen3-1.7B answers with structured actions (`OPEN`, `SCROLL`, `OPEN_SCROLL`, `TAP`, `TYPE`, `BACK`, `HOME`, `SEARCH`, `SCREEN`, `BIG …`) that are parsed, not guessed. It never dead-ends on "I didn't understand": it asks the model, the connected AI, or one short question.
+- **Any AI, one scan.** The assistant takes the name of whichever AI connects (Claude, ChatGPT, Grok Bot, Cursor…; plain "Swype" until one does) and the wake name accepts how speech recognition mishears it ("raven", "the raven", "brave in" for Draven). `swype.py pair-link --qr` (or the MCP tool `swype_pair_link`) prints a QR code: scan it with the phone camera, or tap / copy the `swype://pair` link, then tap *Connect*.
+- **Two taps to set up.** First open walks you to Accessibility, then the microphone. Then it's ready.
+- **Quieter screens.** Voice first: one big button, icons instead of text.
+
+Everything inside one APK (about 1.2 GB, mostly the Qwen3 model): the voice models are fetched at build time by the `fetchVoice` Gradle task (kept out of git, cached in `.voice-cache/`).
+
 Version `0.3.8`: **continuous, not step by step.** While a task or call is on, Swype watches the screen from accessibility events (re-reading only the windows that changed, plus a short refresh), acts on the newest screen, and checks each action against a screen read after it. Speak again to stop it or change course mid-task; old steps are dropped. A phone task can start on partial speech. The call keeps listening while Swype works in other apps. On screen: a small draggable pill (icon + a word, ■ to stop), a box on the element it is about to use, a ripple where a tap was really sent, and ✓ only once the screen shows it worked. With headphones you can talk over its voice. All on the phone; no cloud voice.
 
 Version `0.3.2`:
@@ -28,8 +38,8 @@ The screens above are rendered from the real layouts (Paparazzi). The APK builds
 ## Install and connect
 
 1. On the phone, download the APK and tap **Install** (Android 8 or later). It installs over older versions and keeps your settings.
-2. Open Swype. Android makes you grant one permission yourself: **Accessibility → Swype Controller → On → Allow**. On Android 13+, if the switch is greyed out, open *App info → ⋮ → Allow restricted settings* first. The app links you there.
-3. That's it. A phone that was paired before connects by itself. On a new phone, tap **Send to your agent** and choose your agent's chat. The agent runs one command and the phone connects. The note carries a one-time link and no pair code.
+2. Open Swype. It takes you straight to the two things Android makes you allow yourself: **Accessibility → Swype Controller → On → Allow** (on Android 13+, if the switch is greyed out, *App info → ⋮ → Allow restricted settings* first; the app links you there), then the **microphone**.
+3. Connect your AI: have it run `swype.py pair-link --qr` (or call `swype_pair_link`) and scan the QR with the phone camera, or tap / copy the `swype://pair?…` link it sends. A phone that was paired before connects by itself. A new phone can also tap **Send to your agent**.
 
 **What Android still makes you tap:** the accessibility switch. Only if you turn on listening: the microphone and notification permission dialogs. Swype can't grant these for you, and it doesn't try to.
 
@@ -75,8 +85,8 @@ ntfy.sh allows about 250 messages a day per IP address. Over the relay, the phon
 
 - It's off by default. Turn it on in *Advanced*. Android asks for microphone and notification permission. Tap the *Hey …* row on the main screen to stop it.
 - It listens for the **name of the bot this phone is paired with**. The bot sends its name when it connects, and can change it with `swype_set_wake_name`. You can override the name in *Advanced → Wake name*. If no bot has given a name and you haven't set one, it won't start.
-- Recognition runs on the phone with [Vosk](https://alphacephei.com/vosk/) (Apache 2.0) and its small offline English model, which is downloaded at build time and bundled in the APK. No audio leaves the phone, and nothing is paid.
-- When the name is in the model's dictionary ("draven" is), the recognizer listens only for the name. Other names fall back to an approximate sound-alike match, which is less reliable, and the app says "approximate".
+- Recognition runs on the phone with the same offline engine as the call (Silero VAD + Whisper via sherpa-onnx); only stretches of speech are transcribed. No audio leaves the phone, and nothing is paid.
+- Any name works: the match accepts sound-alikes and split words the recognizer produces ("the raven", "brave in" for Draven).
 - Android requires a notification while any app listens, and only the system's own assistant is exempt. Swype keeps it to a bare icon: no title, no text, no button, minimum importance, silent, hidden on the lock screen. Android or One UI may still print "Swype" in the header, or its own "running" line. Android's green mic dot also shows.
 - When it hears the name, it opens your bot's chat app (the Grok Bot app by default), then looks for that app's *start voice chat* button ("Iniciar un chat de voz") for up to 5 seconds and taps it. If the button isn't there, the app just stays open. The bot can turn the tap off (`swype_set_wake_name` with `call: false`), and so can you in *Advanced*.
 - Android doesn't let a microphone service start by itself after a reboot. Open Swype once after restarting the phone.
@@ -118,9 +128,8 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Limits
 
-- This is a debug build, signed with the Android debug key. The APK is about 60 MB because of the offline speech model.
-- 0.3.2 has not been installed on a real phone yet. The live session was tested against the real Kotlin networking code acting as a phone, through a local relay and through ntfy.sh. The screens were rendered, not photographed.
+- This is a debug build, signed with the Android debug key. The APK is about 1.2 GB: Qwen3-1.7B (~980 MB) plus the voice models (~230 MB) and sherpa-onnx (arm64 only).
+- 0.3.9's voice engine has not been tried on a physical phone yet: latency, the echo canceller during barge-in on the loudspeaker, and Whisper's accuracy on real speech are untested. The models and the sherpa-onnx configuration were checked on a computer with the same release.
 - The direct link needs `cloudflared` and a network that allows Cloudflare tunnels. Where that's blocked, the relay limits above apply.
 - Some phones (Samsung, Xiaomi) may still pause background apps. If your bot can't connect, open Swype once.
-- The mini agent understands skills it was taught and explicit commands (tap, type, scroll, back, home, open, wait, read screen). It doesn't yet run a language model on the phone. Its brain is a pluggable chain, so a free on-device model can be added later. A chosen cloud model uses that provider's API on your own key.
-- Inter font: SIL Open Font License 1.1. Vosk and its model: Apache 2.0.
+- Inter font: SIL Open Font License 1.1. sherpa-onnx and onnxruntime: Apache 2.0 / MIT. Whisper: MIT. Silero VAD: MIT. Piper voices: see each `MODEL_CARD` in `assets/voice/tts-*` (amy: Mycroft mimic3 dataset; sharvard: CC BY 3.0). espeak-ng data: GPL-3.0. Qwen3: Apache 2.0.

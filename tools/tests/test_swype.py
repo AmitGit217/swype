@@ -68,7 +68,9 @@ class EndToEnd(unittest.TestCase):
     def setUpClass(cls):
         cls.srv = fake_relay.start()
         cls.relay = "http://127.0.0.1:%d" % cls.srv.server_address[1]
-        cls.env = dict(os.environ, SWYPE_PAIR_CODE=CODE, SWYPE_RELAY=cls.relay)
+        # A private, unused session socket: a real `swype.py session` on this machine must not answer the CLI.
+        cls.env = dict(os.environ, SWYPE_PAIR_CODE=CODE, SWYPE_RELAY=cls.relay,
+                       SWYPE_SESSION_SOCK=os.path.join(tempfile.gettempdir(), "swype-test-%d.sock" % os.getpid()))
         cls.phone = subprocess.Popen([sys.executable, TOOL, "sim-phone", "--seconds", "60"], env=cls.env,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         cls.phone.stdout.readline()  # "sim-phone listening"
@@ -232,6 +234,251 @@ class PhoneMadeLink(unittest.TestCase):
                         swype.join_pairing("swype://pair?t=nothex")
                 finally:
                     swype.CONF = old
+        finally:
+            srv.shutdown()
+
+
+def _unhex(rows):
+    rows = rows.split()
+    return [[bool(int(r, 16) >> (len(rows) - 1 - x) & 1) for x in range(len(rows))] for r in rows]
+
+
+def _png_info(data):
+    import struct, zlib
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, chunks = 8, {}
+    while pos < len(data):
+        n, = struct.unpack(">I", data[pos:pos + 4])
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+        assert struct.unpack(">I", data[pos + 8 + n:pos + 12 + n])[0] == zlib.crc32(kind + body) & 0xFFFFFFFF
+        chunks[kind] = chunks.get(kind, b"") + body
+        pos += 12 + n
+    w, h, depth, color = struct.unpack(">IIBB", chunks[b"IHDR"][:10])
+    raw, stride = zlib.decompress(chunks[b"IDAT"]), (w * depth + 7) // 8 + 1
+    rows = [raw[i * stride + 1:(i + 1) * stride] for i in range(h)]
+    assert all(raw[i * stride] == 0 for i in range(h))
+    px = lambda x, y: (rows[y][x // 8] >> (7 - x % 8)) & 1  # 1 = white
+    return w, h, depth, color, px
+
+
+# Expected matrices (hex rows, MSB = left column), verified bit-for-bit against python-qrcode and segno.
+HELLO_1M_MASK2 = ("1fc17f 104a41 175d5d 17555d 17555d 105a41 1fd57f 001400 17c67c 0c2fec 1661ce 0e9f9c 116d85 001d08 "
+                  "1fca46 105caf 175225 1751f8 175924 10459c 1fd716")
+ALPHA_1L_MASK0 = ("1fc77f 104841 175e5d 17415d 17455d 104041 1fd57f 001b00 1df6c4 0a3aea 107b73 193410 1eea75 0012ea "
+                  "1fdbfb 105a30 175275 1746e0 175f35 105902 1fd877")
+V7M_MASK3 = ("1fd190aaf97f 10502a887a41 174c30ca125d 1752cd504b5d 174837ff0f5d 10469f1fc041 1fd55555557f 001bcd17a000 "
+             "16e6ffff074b 00284400e107 06d401e0cf2f 103c5adeb6a1 077b54588a00 17396d1e88fe 156633646258 0db4c42b301c "
+             "0bc953e03fe5 0b9dcc789419 04e7f77e8ce2 1336f1af22da 1dfe9bf345fc 11182b11431f 05552b505d57 1718db1a9d18 "
+             "19fc77f0edf8 11a4c2eca28a 15fcb7554920 08030cd172cc 076f7716ba54 1439a02284b3 1f4b05e48ca4 1d219e8fa180 "
+             "12f946e705a6 01100750c2cf 01590990dfc7 0f166a2ab751 1366a5f081f0 001cdb1c891e 1fd245556958 105fb31b711c "
+             "1746c1f0bff5 1751024b9789 175b985c8f62 1046babfa069 1fdc1883c5fc")
+
+
+class QrCode(unittest.TestCase):
+    """Stdlib QR encoder: byte mode, RS over GF(256), interleaving, format/version info, masks."""
+
+    def test_reed_solomon_known_vector(self):
+        # The classic "HELLO WORLD" 1-M example (alphanumeric data codewords -> 10 ECC codewords).
+        data = [32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17]
+        self.assertEqual([196, 35, 39, 119, 235, 215, 231, 226, 93, 23], swype.rs_ecc(data, 10))
+
+    def test_format_and_version_bch(self):
+        self.assertEqual(0b110011000101111, swype.qr_format_bits("L", 4))
+        self.assertEqual(0b101010000010010, swype.qr_format_bits("M", 0))
+        self.assertEqual(0b000111110010010100, swype._qr_version_bits(7))
+        self.assertEqual(0b101000110001101001, swype._qr_version_bits(40))
+
+    def test_capacity_and_version_selection(self):
+        self.assertEqual((16, 19, 64, 669), (swype.qr_capacity(1, "M"), swype.qr_capacity(1, "L"),
+                                             swype.qr_capacity(4, "M"), swype.qr_capacity(20, "M")))
+        self.assertEqual((1, "M"), swype.qr_matrix("x" * 14)[1:3])
+        self.assertEqual((2, "M"), swype.qr_matrix("x" * 15)[1:3])
+        self.assertEqual((10, "M"), swype.qr_matrix("x" * 181)[1:3])  # v9-M holds 180 bytes
+        self.assertEqual((10, "M"), swype.qr_matrix("x" * 213)[1:3])  # 216 codewords - 16-bit length field
+        self.assertEqual((11, "M"), swype.qr_matrix("x" * 214)[1:3])
+        self.assertEqual((40, "L"), swype.qr_matrix("x" * 2953)[1:3])  # too long for M: falls back to L
+        with self.assertRaises(ValueError):
+            swype.qr_matrix("x" * 2954)
+
+    def test_known_matrices(self):
+        for data, ecl, ver, mask, rows in ((b"HELLO WORLD", "M", 1, 2, HELLO_1M_MASK2), (b"ABCDEFGHIJKLMNOPQ", "L", 1, 0, ALPHA_1L_MASK0),
+                                           (b"swype qr v7 " * 10, "M", 7, 3, V7M_MASK3)):
+            m, v, e, k = swype.qr_matrix(data, ecl, ver, mask)
+            self.assertEqual((ver, ecl, mask), (v, e, k))
+            self.assertEqual(_unhex(rows), m, (data, ver))
+
+    def test_structure_and_format_decode(self):
+        for text in ("a", "swype://pair?t=" + "ab" * 16 + "&b=Draven", "x" * 300):
+            m, ver, ecl, mask = swype.qr_matrix(text)
+            n = len(m)
+            self.assertEqual(4 * ver + 17, n)
+            for cx, cy in ((0, 0), (n - 7, 0), (0, n - 7)):  # finder patterns
+                for dy in range(7):
+                    for dx in range(7):
+                        self.assertEqual(max(abs(dx - 3), abs(dy - 3)) != 2, m[cy + dy][cx + dx])
+            for i in range(8, n - 8):  # timing
+                self.assertEqual(i % 2 == 0, m[6][i])
+                self.assertEqual(i % 2 == 0, m[i][6])
+            self.assertTrue(m[n - 8][8])  # dark module
+            bits = [m[i][8] for i in (0, 1, 2, 3, 4, 5, 7, 8)] + [m[8][x] for x in (7, 5, 4, 3, 2, 1, 0)]
+            word = sum(b << i for i, b in enumerate(bits))
+            self.assertEqual(swype.qr_format_bits(ecl, mask), word)
+            copy = [m[8][n - 1 - i] for i in range(8)] + [m[n - 15 + i][8] for i in range(8, 15)]
+            self.assertEqual(word, sum(b << i for i, b in enumerate(copy)))
+            self.assertEqual(mask, min(range(8), key=lambda k: swype.qr_penalty(swype.qr_matrix(text, ecl, ver, k)[0])))
+
+    def test_png_and_text_render(self):
+        m = swype.qr_matrix("HELLO WORLD", "M", 1, 2)[0]
+        w, h, depth, color, px = _png_info(swype.qr_png_bytes(m, scale=3, border=4))
+        self.assertEqual((87, 87, 1, 0), (w, h, depth, color))
+        for y in range(h):
+            for x in range(w):
+                mx, my = x // 3 - 4, y // 3 - 4
+                dark = 0 <= mx < 21 and 0 <= my < 21 and m[my][mx]
+                self.assertEqual(0 if dark else 1, px(x, y))
+        plain = swype.qr_text(m).split("\n")
+        self.assertEqual(15, len(plain))  # (21 + 8) rows, two per line
+        self.assertTrue(all(len(r) == 29 for r in plain))
+        self.assertEqual("█" * 29, plain[0])  # light quiet zone drawn as blocks
+        self.assertEqual("████ ▄▄▄▄▄ ", plain[2][:11])
+        ansi = swype.qr_text(m, ansi=True).split("\n")
+        self.assertTrue(ansi[0].startswith("\x1b[30;107m") and ansi[0].endswith("\x1b[0m"))
+        self.assertEqual(" " * 29, ansi[0][len("\x1b[30;107m"):-len("\x1b[0m")])
+
+    def test_pair_link_round_trip(self):
+        token, link = swype.make_pair_link("Grok Bot", "https://relay.example/")
+        m, ver, ecl, mask = swype.qr_matrix(link)
+        self.assertEqual("M", ecl)
+        # Read the data codewords back out of the matrix (unmask + zigzag) and parse the link again.
+        fresh = swype.qr_matrix(link, ecl, ver, mask)[0]
+        self.assertEqual(m, fresh)
+        n, f = len(m), swype._QR_MASKS[mask]
+        fn = self._function_map(ver)
+        bits = []
+        for right in range(n - 1, 0, -2):
+            right -= right <= 6
+            up = ((right + 1) & 2) == 0
+            for vert in range(n):
+                y = n - 1 - vert if up else vert
+                bits += [int(m[y][x] ^ f(x, y)) for x in (right, right - 1) if not fn[y][x]]
+        cw = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits) - 7, 8)]
+        nb = swype._QR_BLOCKS[ecl][ver - 1]
+        cap = swype.qr_capacity(ver, ecl)
+        short = cap // nb
+        nlong = cap % nb
+        blocks = [[] for _ in range(nb)]
+        it = iter(cw)
+        for i in range(short + 1):
+            for b in range(nb):
+                if i < short or b >= nb - nlong:
+                    blocks[b].append(next(it))
+        stream = sum(blocks, [])
+        bitstr = "".join("{:08b}".format(c) for c in stream)
+        self.assertEqual("0100", bitstr[:4])
+        length = int(bitstr[4:12], 2)
+        payload = bytes(int(bitstr[12 + 8 * i:20 + 8 * i], 2) for i in range(length)).decode()
+        self.assertEqual(link, payload)
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(payload).query)
+        self.assertEqual(([token], ["Grok Bot"], ["https://relay.example"]), (q["t"], q["b"], q["r"]))
+
+    @staticmethod
+    def _function_map(ver):
+        """Non-data modules, straight from the spec: finders + separators + format areas, timing,
+        alignment patterns, version info (v7+)."""
+        n = 4 * ver + 17
+        fn = [[False] * n for _ in range(n)]
+        for y in range(n):
+            for x in range(n):
+                fn[y][x] = (x < 9 and y < 9) or (x >= n - 8 and y < 9) or (x < 9 and y >= n - 8) or x == 6 or y == 6 \
+                    or (ver >= 7 and ((x >= n - 11 and y < 6) or (y >= n - 11 and x < 6)))
+        al = swype._qr_align(ver)
+        for cy in al:
+            for cx in al:
+                if not fn[cy][cx]:
+                    for y in range(cy - 2, cy + 3):
+                        for x in range(cx - 2, cx + 3):
+                            fn[y][x] = True
+        return fn
+
+    def test_cli_qr_and_png(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "q.png")
+            p = subprocess.run([sys.executable, TOOL, "qr", "HELLO WORLD", "--png", path], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, NO_COLOR="1"))
+            self.assertEqual(0, p.returncode, p.stderr)
+            self.assertIn(swype.qr_text(swype.qr_matrix("HELLO WORLD")[0]), p.stdout)
+            self.assertIn(path, p.stdout)
+            with open(path, "rb") as f:
+                w, h, _, _, px = _png_info(f.read())
+            m = swype.qr_matrix("HELLO WORLD")[0]
+            self.assertEqual(((len(m) + 8) * 8,) * 2, (w, h))
+            self.assertEqual(0, px(4 * 8, 4 * 8))  # finder corner dark
+            self.assertEqual(1, px(0, 0))  # quiet zone light
+            p = subprocess.run([sys.executable, TOOL, "qr"], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(0, p.returncode)
+
+    def test_cli_pair_link_qr_png(self):
+        srv = fake_relay.start()
+        relay = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                path = os.path.join(home, "pair.png")
+                env = dict(os.environ, HOME=home, NO_COLOR="1")
+                env.pop("SWYPE_PAIR_CODE", None)
+                p = subprocess.run([sys.executable, TOOL, "pair-link", "--bot", "Claude", "--relay", relay, "--qr", "--png", path, "--wait", "1"],
+                                   env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(1, p.returncode)  # no phone answered: unchanged behaviour
+                link = next(l for l in p.stdout.splitlines() if l.startswith("swype://pair?"))
+                self.assertIn(swype.qr_text(swype.qr_matrix(link)[0]), p.stdout)
+                self.assertIn("No phone answered in time.", p.stdout)
+                self.assertTrue(os.path.exists(path))
+                self.assertFalse(os.path.exists(os.path.join(home, ".config", "swype", "pair.json")))
+        finally:
+            srv.shutdown()
+
+    def test_mcp_pair_link_pairs_in_background(self):
+        srv = fake_relay.start()
+        relay = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                env = dict(os.environ, HOME=home, SWYPE_RELAY=relay)
+                env.pop("SWYPE_PAIR_CODE", None)
+                env.pop("SWYPE_BOT_NAME", None)
+                png = os.path.join(home, "qr.png")
+                mcp = subprocess.Popen([sys.executable, TOOL, "mcp", "--no-tunnel"], env=env, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, text=True)
+                try:
+                    mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n")
+                    mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                        "name": "swype_pair_link", "arguments": {"bot": "ChatGPT", "png_path": png}}}) + "\n")
+                    mcp.stdin.flush()
+                    tools = json.loads(mcp.stdout.readline())["result"]["tools"]
+                    schema = next(t for t in tools if t["name"] == "swype_pair_link")["inputSchema"]["properties"]
+                    self.assertEqual({"bot", "png_path"}, set(schema))
+                    res = json.loads(mcp.stdout.readline())["result"]
+                    self.assertFalse(res["isError"])
+                    r = json.loads(res["content"][0]["text"])
+                    self.assertEqual(png, r["qr_png"])
+                    self.assertTrue(r["instructions"].startswith("Show the QR to the user"))
+                    self.assertEqual(swype.qr_text(swype.qr_matrix(r["link"])[0]), r["qr_text"])
+                    with open(png, "rb") as f:
+                        self.assertEqual(b"\x89PNG", f.read(4))
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(r["link"]).query)
+                    self.assertEqual(["ChatGPT"], q["b"])
+                    phone = swype.sim_pair_phone(q["t"][0], relay)
+                    self.assertEqual("ChatGPT", phone["bot"])
+                    conf = os.path.join(home, ".config", "swype", "pair.json")
+                    end = time.time() + 15
+                    while time.time() < end and not os.path.exists(conf):
+                        time.sleep(0.2)
+                    with open(conf) as f:
+                        saved = json.load(f)
+                    self.assertEqual((phone["code"], "ChatGPT"), (saved["code"], saved["bot"]))
+                    self.assertNotIn(phone["code"], json.dumps(r))
+                finally:
+                    mcp.stdin.close()
+                    mcp.wait(15)
+                    mcp.stdout.close()
         finally:
             srv.shutdown()
 

@@ -56,7 +56,7 @@ object Prefs {
     fun relay(c: Context) = p(c).getString("relay", "")!!.trim().ifBlank { DEFAULT_RELAY }
     fun setRelay(c: Context, v: String) = p(c).edit().putString("relay", v.trim()).apply()
 
-    /** True once a real command from Draven arrived with this pair code: the pairing step ticks itself. */
+    /** True once a real command from the paired AI arrived with this pair code: the pairing step ticks itself. */
     fun remoteUsed(c: Context) = p(c).getBoolean("remoteUsed", false)
     fun setRemoteUsed(c: Context, v: Boolean) = p(c).edit().putBoolean("remoteUsed", v).apply()
     /** Paired = an agent has used this code, or the code came from a pairing exchange that named the bot. */
@@ -77,21 +77,21 @@ object Prefs {
     }
     fun wakeNameOverride(c: Context) = p(c).getString("wakeName", "")!!.trim()
     fun setWakeNameOverride(c: Context, v: String) = p(c).edit().putString("wakeName", WakeMatcher.cleanName(v)).apply()
-    /** The paired bot's display name ("Draven"), or "your bot" before it has said its name. */
-    fun botLabel(c: Context) = botName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }.ifBlank { "your bot" }
-    /** The small on-phone version of whichever bot is connected: "Mini Draven", or "Mini agent" before any bot named itself. */
+    /** The connected AI's display name ("Claude", "ChatGPT"…), or "Swype" until an AI has connected and said its name. */
+    fun botLabel(c: Context) = botName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }.ifBlank { "Swype" }
     /**
      * Short profile the connected bot gave its mini copy: brief instructions (how it talks, what it does).
      * Stored on the phone; replaced when the connected bot sends a new one or a different bot connects.
      */
     fun miniProfile(c: Context) = p(c).getString("miniProfile", "")!!.trim()
     fun setMiniProfile(c: Context, v: String) = p(c).edit().putString("miniProfile", v.trim().take(600)).apply()
-    fun miniLabel(c: Context) = if (botName(c).isBlank()) "Mini agent" else "Mini " + botLabel(c)
+    /** The small on-phone version of whichever AI is connected: "Mini Claude", or "Swype" before any AI named itself. */
+    fun miniLabel(c: Context) = if (botName(c).isBlank()) "Swype" else "Mini " + botLabel(c)
     fun wakeLabel(c: Context) = wakeName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }
 
     /** The name Swype listens for, or "" when no bot has told it a name yet and the user has not set one. */
     fun wakeName(c: Context) = wakeNameOverride(c).ifBlank { botName(c) }
-    /** App to open when the name is heard (the bot's chat app). Default: the Grok Bot app. */
+    /** App to open when the name is heard (the AI's chat app). Default: the Grok Bot app. */
     fun chatApp(c: Context) = p(c).getString("chatApp", "")!!.trim().ifBlank { "ai.x.grok.bot" }
     fun setChatApp(c: Context, v: String) = p(c).edit().putString("chatApp", v.trim()).apply()
 
@@ -104,6 +104,19 @@ object Prefs {
     /** Set when the user taps a setup button, so the app can come back to the checklist by itself. */
     fun setupPending(c: Context) = p(c).getBoolean("setupPending", false)
     fun setSetupPending(c: Context, v: Boolean) = p(c).edit().putBoolean("setupPending", v).apply()
+
+    /** First open: the accessibility step was launched by itself once (so setup is two taps). */
+    fun autoSetupStarted(c: Context) = p(c).getBoolean("autoSetupStarted", false)
+    fun setAutoSetupStarted(c: Context, v: Boolean) = p(c).edit().putBoolean("autoSetupStarted", v).apply()
+    /** First open: the microphone dialog was shown by itself once, right after accessibility came on. */
+    fun autoMicAsked(c: Context) = p(c).getBoolean("autoMicAsked", false)
+    fun setAutoMicAsked(c: Context, v: Boolean) = p(c).edit().putBoolean("autoMicAsked", v).apply()
+    /** Hash of the last swype://pair link taken from the clipboard, so a copied link pairs only once. */
+    fun clipPairHash(c: Context) = p(c).getString("clipPairHash", "")!!
+    fun setClipPairHash(c: Context, v: String) = p(c).edit().putString("clipPairHash", v).apply()
+    /** Timestamp of the last clipboard clip Swype looked at, so it reads each new clip once (Android 12+ shows a toast per read). */
+    fun clipSeenAt(c: Context) = p(c).getLong("clipSeenAt", 0L)
+    fun setClipSeenAt(c: Context, v: Long) = p(c).edit().putLong("clipSeenAt", v).apply()
 
     /** Shared secret other agents must send. Generated on this phone, never leaves it unless the user copies it. */
     fun token(c: Context): String {

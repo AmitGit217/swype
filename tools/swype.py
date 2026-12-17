@@ -10,8 +10,11 @@ optional direct WebSocket (through a free Cloudflare quick tunnel when `cloudfla
 removes per-message setup and the relay's daily message limit. Every message on either path is gzip +
 AES-256-GCM sealed with a key derived from the pair code, so relays and tunnels only see ciphertext.
 
-  swype.py pair-link [--bot Draven]   one-time link for the user to tap on the phone (no code to copy);
-                                      waits up to 10 min for the phone, then saves the pair code (mode 600)
+  swype.py pair-link [--bot Draven] [--qr] [--png qr.png]
+                                      one-time link for the user to tap on the phone, or scan as a QR with the
+                                      phone camera (no code to copy); waits up to 10 min for the phone, then
+                                      saves the pair code (mode 600)
+  swype.py qr "text" [--png qr.png]   print any text as a QR code (stdlib encoder, no extra packages)
   swype.py pair                       manual fallback: read a pair code from stdin and save it
   swype.py mcp                        MCP server on stdio, backed by the live session (see MCP_TOOLS)
   swype.py session [--no-tunnel]      keep a live session open for the CLI commands below
@@ -29,7 +32,7 @@ Config: ~/.config/swype/pair.json  ({"code": "...", "relay": "https://ntfy.sh", 
 or SWYPE_PAIR_CODE / SWYPE_RELAY / SWYPE_BOT_NAME. Needs python3, 'cryptography', and for the direct
 link 'websockets' (optional).
 """
-import argparse, asyncio, base64, gzip, hashlib, json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+import argparse, asyncio, base64, gzip, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -318,6 +321,279 @@ def await_pairing(token, bot="", relay="", wait=600, save=True):
     if got.get("code") and save:
         save_conf(got["code"], relay, bot or bot_name())
     return got.get("code")
+
+
+# ---------- QR code (stdlib only): byte mode, ECC L/M/Q/H, versions 1..40 ----------
+# Show the pair link as a QR: the phone camera scans it and opens Swype, nothing to type.
+
+_QR_ECL = {"L": 1, "M": 0, "Q": 3, "H": 2}  # format-info bits
+_QR_ECC_PER_BLOCK = {
+    "L": (7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30),
+    "M": (10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28),
+    "Q": (13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30),
+    "H": (17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30)}
+_QR_BLOCKS = {
+    "L": (1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25),
+    "M": (1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49),
+    "Q": (1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68),
+    "H": (1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81)}
+_GF_EXP, _GF_LOG = [0] * 512, [0] * 256
+_v = 1
+for _i in range(255):
+    _GF_EXP[_i], _GF_LOG[_v] = _v, _i
+    _v = (_v << 1) ^ (0x11D if _v & 0x80 else 0)
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+
+def _gf_mul(a, b):
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]] if a and b else 0
+
+
+def rs_ecc(data, n):
+    """Reed-Solomon error-correction codewords (GF(256), poly 0x11D, generator roots 2^0..2^(n-1))."""
+    gen = [1]
+    for i in range(n):  # gen *= (x - 2^i), highest power first
+        gen = [a ^ _gf_mul(b, _GF_EXP[i]) for a, b in zip(gen + [0], [0] + gen)]
+    rem = [0] * n
+    for d in data:
+        f = d ^ rem[0]
+        rem = rem[1:] + [0]
+        for j in range(n):
+            rem[j] ^= _gf_mul(gen[j + 1], f)
+    return rem
+
+
+def _qr_raw_modules(ver):
+    r = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        na = ver // 7 + 2
+        r -= (25 * na - 10) * na - 55
+        if ver >= 7:
+            r -= 36
+    return r
+
+
+def qr_capacity(ver, ecl):
+    """Data codewords (bytes) for a version and ECC level."""
+    return _qr_raw_modules(ver) // 8 - _QR_ECC_PER_BLOCK[ecl][ver - 1] * _QR_BLOCKS[ecl][ver - 1]
+
+
+def _qr_align(ver):
+    if ver == 1:
+        return []
+    na, size = ver // 7 + 2, ver * 4 + 17
+    step = (ver * 8 + na * 3 + 5) // (na * 4 - 4) * 2
+    return [6] + sorted(size - 7 - i * step for i in range(na - 1))
+
+
+def qr_format_bits(ecl, mask):
+    d = _QR_ECL[ecl] << 3 | mask
+    r = d
+    for _ in range(10):
+        r = (r << 1) ^ ((r >> 9) * 0x537)
+    return (d << 10 | r) ^ 0x5412
+
+
+def _qr_version_bits(ver):
+    r = ver
+    for _ in range(12):
+        r = (r << 1) ^ ((r >> 11) * 0x1F25)
+    return ver << 12 | r
+
+
+_QR_MASKS = (lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+             lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+             lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+             lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0)
+
+
+def qr_penalty(m):
+    """Standard mask penalty (N1=3, N2=3, N3=40, N4=10)."""
+    n, p = len(m), 0
+    lines = [row for row in m] + [[m[y][x] for y in range(n)] for x in range(n)]
+    for ln in lines:
+        run = 1
+        for i in range(1, n + 1):
+            if i < n and ln[i] == ln[i - 1]:
+                run += 1
+            else:
+                if run >= 5:
+                    p += run - 2
+                run = 1
+        s = "".join("1" if c else "0" for c in ln)
+        p += 40 * (_count(s, "10111010000") + _count(s, "00001011101"))
+    for y in range(n - 1):
+        for x in range(n - 1):
+            if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                p += 3
+    dark = sum(map(sum, m))
+    return p + 10 * (abs(dark * 100 // (n * n) - 50) // 5)
+
+
+def _count(s, pat):
+    return sum(1 for i in range(len(s) - len(pat) + 1) if s.startswith(pat, i))
+
+
+def qr_matrix(data, ecl="M", version=None, mask=None):
+    """QR code for `data` (str -> UTF-8 bytes) in byte mode. Returns (matrix, version, ecl, mask);
+    matrix[y][x] is True for dark. Picks the smallest version (falls back M -> L if too long)
+    and the mask with the lowest penalty unless forced."""
+    data = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    levels = [ecl] + (["L"] if ecl != "L" and version is None else [])
+    for ecl in levels:
+        vers = [version] if version else range(1, 41)
+        ver = next((v for v in vers if 4 + (8 if v < 10 else 16) + 8 * len(data) <= 8 * qr_capacity(v, ecl)), None)
+        if ver:
+            break
+    else:
+        raise ValueError("data too long for a QR code (%d bytes)" % len(data))
+    cap = qr_capacity(ver, ecl)
+    bits = []
+
+    def put(val, n):
+        bits.extend((val >> i) & 1 for i in range(n - 1, -1, -1))
+    put(4, 4)
+    put(len(data), 8 if ver < 10 else 16)
+    for b in data:
+        put(b, 8)
+    put(0, min(4, cap * 8 - len(bits)))
+    put(0, -len(bits) % 8)
+    cw = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    cw += [(0xEC, 0x11)[i % 2] for i in range(cap - len(cw))]
+    # split into blocks, add ECC, interleave
+    nb, ne, raw = _QR_BLOCKS[ecl][ver - 1], _QR_ECC_PER_BLOCK[ecl][ver - 1], _qr_raw_modules(ver) // 8
+    nshort, slen = nb - raw % nb, raw // nb
+    blocks, k = [], 0
+    for i in range(nb):
+        d = cw[k:k + slen - ne + (0 if i < nshort else 1)]
+        k += len(d)
+        blocks.append((d, rs_ecc(d, ne)))
+    out = [b[0][i] for i in range(slen - ne + 1) for b in blocks if i < len(b[0])]
+    out += [b[1][i] for i in range(ne) for b in blocks]
+    # function patterns
+    size = ver * 4 + 17
+    m = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+
+    def setf(x, y, dark):
+        m[y][x], fn[y][x] = bool(dark), True
+    for i in range(size):
+        setf(6, i, i % 2 == 0)
+        setf(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < size and 0 <= cy + dy < size:
+                    setf(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    al = _qr_align(ver)
+    for i in al:
+        for j in al:
+            if (i, j) not in ((6, 6), (6, size - 7), (size - 7, 6)):
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        setf(i + dx, j + dy, max(abs(dx), abs(dy)) != 1)
+
+    def draw_format(msk):
+        f = qr_format_bits(ecl, msk)
+        b = [(f >> i) & 1 for i in range(15)]
+        for i in range(6):
+            setf(8, i, b[i])
+        setf(8, 7, b[6])
+        setf(8, 8, b[7])
+        setf(7, 8, b[8])
+        for i in range(9, 15):
+            setf(14 - i, 8, b[i])
+        for i in range(8):
+            setf(size - 1 - i, 8, b[i])
+        for i in range(8, 15):
+            setf(8, size - 15 + i, b[i])
+        setf(8, size - 8, True)
+    draw_format(0)  # reserve
+    if ver >= 7:
+        vb = _qr_version_bits(ver)
+        for i in range(18):
+            a, b = size - 11 + i % 3, i // 3
+            setf(a, b, (vb >> i) & 1)
+            setf(b, a, (vb >> i) & 1)
+    # data, zigzag from the bottom right
+    i, nbits = 0, len(out) * 8
+    for right in range(size - 1, 0, -2):
+        if right <= 6:
+            right -= 1
+        up = ((right + 1) & 2) == 0
+        for vert in range(size):
+            y = size - 1 - vert if up else vert
+            for x in (right, right - 1):
+                if not fn[y][x] and i < nbits:
+                    m[y][x] = bool((out[i >> 3] >> (7 - (i & 7))) & 1)
+                    i += 1
+
+    def masked(msk):
+        f = _QR_MASKS[msk]
+        mm = [[m[y][x] ^ (not fn[y][x] and f(x, y)) for x in range(size)] for y in range(size)]
+        saved = [r[:] for r in m]
+        draw_format(msk)
+        for y in range(size):
+            for x in range(size):
+                if fn[y][x]:
+                    mm[y][x] = m[y][x]
+        m[:] = saved
+        return mm
+    if mask is None:
+        mask = min(range(8), key=lambda k: qr_penalty(masked(k)))
+    return masked(mask), ver, ecl, mask
+
+
+def qr_text(matrix, border=4, ansi=False):
+    """Terminal QR with half blocks (two module rows per text line). Plain text draws the LIGHT modules
+    as blocks (like `qrencode -t UTF8`: white quiet zone on a dark terminal). ansi=True forces black on
+    white with escape codes, so it scans on dark and light terminals alike."""
+    n = len(matrix)
+    total = n + 2 * border
+
+    def light(x, y):
+        if y >= total:
+            return None  # padding below the last row: leave the terminal background
+        x, y = x - border, y - border
+        return not (0 <= x < n and 0 <= y < n and matrix[y][x])
+    rows = []
+    for y in range(0, total, 2):
+        line = []
+        for x in range(total):
+            t, b = light(x, y), light(x, y + 1)
+            if ansi:  # draw dark modules in black on a white background
+                t, b = t is False, b is False
+            line.append(" ▄▀█"[(2 if t else 0) | (1 if b else 0)])
+        s = "".join(line)
+        rows.append("\x1b[30;107m" + s + "\x1b[0m" if ansi else s)
+    return "\n".join(rows)
+
+
+def qr_png_bytes(matrix, scale=8, border=4):
+    """1-bit grayscale PNG (stdlib zlib/struct)."""
+    import struct, zlib
+    n = len(matrix)
+    w = (n + 2 * border) * scale
+    raw = bytearray()
+    for y in range(w):
+        my = y // scale - border
+        bits = [not (0 <= my < n and 0 <= x // scale - border < n and matrix[my][x // scale - border]) for x in range(w)]
+        bits += [False] * (-w % 8)
+        raw.append(0)
+        raw += bytes(int("".join("1" if b else "0" for b in bits[i:i + 8]), 2) for i in range(0, len(bits), 8))
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, w, 1, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+def write_qr_png(data, path, scale=8, border=4):
+    path = os.path.abspath(os.path.expanduser(path))
+    with open(path, "wb") as f:
+        f.write(qr_png_bytes(qr_matrix(data)[0], scale, border))
+    return path
 
 
 # ---------- live session ----------
@@ -1011,8 +1287,9 @@ MCP_TOOLS = [
     {"name": "swype_stop_task", "description": "Stop the running task or action.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "swype_set_wake_name", "description": "Set the name the phone listens for (your bot's name). Only matters if the user turned listening on in Swype; it never turns the microphone on.",
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
-    {"name": "swype_pair_link", "description": "Make a one-time link for the user to tap on their phone to connect Swype (no code to copy; the pair code never appears in the chat). Send the link to the user privately. Pairing finishes in the background within 10 minutes.",
-     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_pair_link", "description": "Pair a phone with zero typing: makes a one-time swype:// link plus a QR code of it (PNG file and terminal text). Show the QR to the user or send the link privately; they scan it with the phone camera or tap it and Swype pairs by itself (the pair code never appears in the chat). Pairing finishes in the background within 10 minutes and is saved.",
+     "inputSchema": {"type": "object", "properties": {"bot": {"type": "string", "description": "Your name (default: SWYPE_BOT_NAME / pair.json)"},
+                                                       "png_path": {"type": "string", "description": "Where to write the QR PNG (default: a temp file)"}}}},
     {"name": "swype_ping", "description": "Check that the phone is online and Swype's remote control is on.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "swype_stream", "description": "Mini server for live streaming: starts (once) a local page and server-sent-event feed of the phone's screen, pushed as it changes. Returns the URLs (127.0.0.1 only). Also starts watching.",
@@ -1050,15 +1327,23 @@ def mcp(tunnel=True):
     def tool(name, a):
         if name == "swype_pair_link":
             _, relay = (load_conf() if (os.environ.get("SWYPE_PAIR_CODE") or os.path.exists(CONF)) else ("", DEFAULT_RELAY))
-            token, link = make_pair_link(bot_name(), os.environ.get("SWYPE_RELAY", "") or relay)
+            relay = os.environ.get("SWYPE_RELAY", "") or relay
+            bot = str(a.get("bot") or "").strip() or bot_name()
+            token, link = make_pair_link(bot, relay)
+            png = a.get("png_path")
+            if not png:
+                fd, png = tempfile.mkstemp(prefix="swype-pair-", suffix=".png")
+                os.close(fd)
+            png = write_qr_png(link, png)
 
             def finish():
-                if await_pairing(token, bot_name(), os.environ.get("SWYPE_RELAY", "") or relay) and live["obj"]:
+                if await_pairing(token, bot, relay) and live["obj"]:
                     live["obj"].close()
                     live["obj"] = None
             threading.Thread(target=finish, daemon=True).start()
-            return {"ok": True, "result": {"link": link, "expires_in_seconds": 600,
-                                            "say": "Tap this on your phone to connect Swype: " + link}}
+            return {"ok": True, "result": {"link": link, "qr_png": png, "qr_text": qr_text(qr_matrix(link)[0]), "expires_in_seconds": 600,
+                                            "instructions": "Show the QR to the user or send the link; they scan it with the phone camera or tap it; Swype pairs by itself",
+                                            "say": "Scan this QR with your phone camera (or tap the link) to connect Swype: " + link}}
         if name == "swype_watch":
             return L().watch(a.get("seconds"))
         if name == "swype_screen":
@@ -1144,11 +1429,20 @@ def mcp(tunnel=True):
         live["obj"].close()
 
 
+def show_qr(text, terminal=True, png="", title=""):
+    if terminal:
+        if title:
+            print(title)
+        print(qr_text(qr_matrix(text)[0], ansi=sys.stdout.isatty() and not os.environ.get("NO_COLOR")), flush=True)
+    if png:
+        print("QR code saved to", write_qr_png(text, png), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["pair", "pair-link", "ping", "observe", "run", "status", "stop", "mcp", "session",
                                     "screen", "events", "act", "watch", "unwatch", "wake-name", "sim-phone",
-                                    "mini", "handoff", "teach", "pair-join"])
+                                    "mini", "handoff", "teach", "pair-join", "qr"])
     ap.add_argument("rest", nargs="*")
     ap.add_argument("--wait", type=float, default=0)
     ap.add_argument("--relay", default="")
@@ -1159,6 +1453,8 @@ def main():
     ap.add_argument("--after", type=int, default=0)
     ap.add_argument("--no-tunnel", action="store_true")
     ap.add_argument("--phrase", action="append")
+    ap.add_argument("--qr", action="store_true", help="pair-link: also print the link as a QR code")
+    ap.add_argument("--png", default="", help="pair-link / qr: write the QR code as a PNG here")
     a = ap.parse_args()
     if a.relay:
         os.environ["SWYPE_RELAY"] = a.relay
@@ -1174,9 +1470,15 @@ def main():
         token, link = make_pair_link(bot, a.relay)
         print("Send this to the user privately; one tap on the phone connects Swype (valid 10 min, one use):")
         print(link, flush=True)
+        show_qr(link, a.qr, a.png, "Or scan this QR with the phone camera:")
         code = await_pairing(token, bot, a.relay, wait=a.wait or 600)
         print("Paired; saved to", CONF if code else "", "(code not printed)" if code else "No phone answered in time.")
         sys.exit(0 if code else 1)
+    if a.cmd == "qr":
+        if not a.rest:
+            sys.exit('qr needs the text to encode')
+        show_qr(" ".join(a.rest), True, a.png)
+        return
     if a.cmd == "pair-join":
         if not a.rest:
             sys.exit("pair-join needs the link from the phone")

@@ -114,12 +114,19 @@ object LocalModel {
     /**
      * One answer from the on-device model. Null if the model isn't ready or fails.
      * [screen] is the real screen text when the phone could read it, so the model can talk about it.
+     * With [actions] the reply may be one action line (see [ModelActions]); by default only talk, as before.
      */
-    fun answer(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?): String? {
+    fun answer(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
+               actions: Boolean = false): String? =
+        raw(mini, bot, history, user, lang, screen, appLabel, actions)?.let { clean(it) }?.ifBlank { null }
+
+    /** The model's reply as it came (lines kept), or null. */
+    private fun raw(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
+                    actions: Boolean): String? {
         val e = engine ?: return null
         if (!e.isInitialized()) return null
         return try {
-            val sys = systemPrompt(mini, bot, lang, screen, appLabel, history)
+            val sys = systemPrompt(mini, bot, lang, screen, appLabel, history, actions)
             val conv = e.createConversation(ConversationConfig(
                 systemInstruction = Contents.of(sys),
                 thinkingConfig = ThinkingConfig(enableThinking = false),
@@ -127,21 +134,109 @@ object LocalModel {
             ))
             try {
                 val msg = conv.sendMessage(user)
-                val text = msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
-                clean(text).ifBlank { null }
+                msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.ifBlank { null }
             } finally { try { conv.close() } catch (_: Exception) { } }
         } catch (_: Throwable) { null }
     }
 
-    fun systemPrompt(mini: String, bot: String, lang: String, screen: String?, appLabel: String?, history: List<String>): String {
+    /**
+     * Asks the on-device model and reads its reply as a decision: run phone steps ([ModelActions.Decision.Act]),
+     * send the task to the connected AI ([ModelActions.Decision.Big]), read the screen, or just say something.
+     * Null when the model isn't ready or fails.
+     */
+    fun decide(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?): ModelActions.Decision? {
+        val out = raw(mini, bot, history, user, lang, screen, appLabel, actions = true) ?: return null
+        return ModelActions.parse(out).takeUnless { it is ModelActions.Decision.Say && it.text.isBlank() }
+    }
+
+    /**
+     * Streaming version of [decide] for the voice call: when the reply is plain talk, [onSpeech] gets each finished
+     * sentence while the model is still writing the rest, so the voice starts early. Action lines (OPEN, BIG, ...)
+     * are held back until complete. [onDone] gets the decision (null if the model failed) on the model's thread.
+     */
+    fun decideStream(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
+                     onSpeech: (String) -> Unit, onDone: (ModelActions.Decision?, Boolean) -> Unit) {
+        val e = engine
+        if (e == null || !e.isInitialized()) { onDone(null, false); return }
+        val conv = try {
+            e.createConversation(ConversationConfig(
+                systemInstruction = Contents.of(systemPrompt(mini, bot, lang, screen, appLabel, history, true)),
+                thinkingConfig = ThinkingConfig(enableThinking = false),
+                maxOutputToken = 160,
+            ))
+        } catch (_: Throwable) { onDone(null, false); return }
+        val full = StringBuilder()
+        var spokenUpTo = 0
+        var talk: Boolean? = null // null until the first word shows whether this is an action line
+        fun close() { try { conv.close() } catch (_: Exception) { } }
+        try {
+            conv.sendMessageAsync(user, object : com.google.ai.edge.litertlm.MessageCallback {
+                override fun onMessage(message: com.google.ai.edge.litertlm.Message) {
+                    full.append(message.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text })
+                    val visible = clean(full.toString())
+                    if (talk == null) {
+                        val first = visible.trimStart().split(Regex("[\\s:]+")).firstOrNull()?.uppercase()?.trim('"', '*') ?: ""
+                        if (visible.length >= 12 || visible.contains(' ')) talk = first.isNotEmpty() && first !in ModelActions.KEYWORDS && first != "ACTION"
+                    }
+                    if (talk == true) {
+                        // Speak every sentence that is complete (followed by more text).
+                        val parts = VoiceText.sentences(visible.substring(minOf(spokenUpTo, visible.length)))
+                        if (parts.size > 1) {
+                            val ready = parts.dropLast(1).joinToString(" ")
+                            onSpeech(ready)
+                            spokenUpTo = visible.indexOf(parts.last(), spokenUpTo).takeIf { it >= 0 } ?: visible.length
+                        }
+                    }
+                }
+                override fun onDone() {
+                    close()
+                    val visible = clean(full.toString())
+                    if (talk == true) {
+                        val rest = visible.substring(minOf(spokenUpTo, visible.length)).trim()
+                        if (rest.isNotEmpty()) onSpeech(rest)
+                        onDone(ModelActions.Decision.Say(visible), spokenUpTo > 0 || rest.isNotEmpty())
+                    } else {
+                        val d = if (full.isBlank()) null else ModelActions.parse(full.toString()).takeUnless { it is ModelActions.Decision.Say && it.text.isBlank() }
+                        if (d is ModelActions.Decision.Say && d.text.isNotBlank()) { onSpeech(d.text); onDone(d, true) } else onDone(d, false)
+                    }
+                }
+                override fun onError(throwable: Throwable) { close(); onDone(null, false) }
+            })
+        } catch (_: Throwable) { close(); onDone(null, false) }
+    }
+
+    fun systemPrompt(mini: String, bot: String, lang: String, screen: String?, appLabel: String?, history: List<String>,
+                     actions: Boolean = true): String {
         val sb = StringBuilder()
         sb.append("You are ").append(mini).append(", a small voice assistant on the user's Android phone. ")
-        sb.append("Answer in the language the user speaks, English or Spanish. Keep answers short: one to three sentences, easy to say aloud. ")
-        sb.append("Be honest: if you don't know, say so. Never say you are listening or ask the user to tell you more instead of answering. ")
-        sb.append("For big work like long writing, research or sending messages, say ").append(bot).append(" can do it. ")
-        sb.append("If the user asks you to see, look at, read or describe the screen, reply with exactly SCREEN and nothing else. ")
-        sb.append("If the request needs big work like long writing, research, translation or sending a message, reply with exactly BIG and nothing else. ")
-        sb.append("You cannot tap or open apps yourself in this reply.\n")
+        sb.append("Answer in the language the user speaks, English or Spanish. ")
+        if (actions) {
+            sb.append("Reply in ONE of two ways.\n")
+            sb.append("1) If the user wants something done on the phone, reply with exactly one action line and nothing else:\n")
+            sb.append("OPEN <app>\nSCROLL DOWN\nSCROLL UP\nOPEN_SCROLL <app>\nTAP <label>\nTYPE <text>\nBACK\nHOME\nSEARCH <query>\nSEARCH <query> IN <app>\n")
+            sb.append("If the user asks you to see, look at, read or describe the screen, reply with exactly SCREEN and nothing else.\n")
+            sb.append("If the task needs several steps or big work (sending messages, writing, research, translation, shopping, booking), ")
+            sb.append("reply with exactly BIG followed by the whole task, and ").append(bot).append(" will do it.\n")
+            sb.append("2) Otherwise reply with a short spoken answer: one to three sentences, easy to say aloud, no lists, no markup.\n")
+            sb.append("Examples:\n")
+            sb.append("User: can you scroll Instagram -> OPEN_SCROLL Instagram\n")
+            sb.append("User: abre WhatsApp -> OPEN WhatsApp\n")
+            sb.append("User: go back -> BACK\n")
+            sb.append("User: pon flamenco en YouTube -> SEARCH flamenco IN YouTube\n")
+            sb.append("User: search penguins -> SEARCH penguins\n")
+            sb.append("User: toca Ajustes -> TAP Ajustes\n")
+            sb.append("User: what's on my screen -> SCREEN\n")
+            sb.append("User: send a WhatsApp to mom saying hi -> BIG send a WhatsApp to mom saying hi\n")
+            sb.append("User: how are you -> I'm good, thanks. How about you?\n")
+            sb.append("Be honest: if you don't know, say so. Never say you are listening or ask the user to tell you more instead of answering.\n")
+        } else {
+            sb.append("Keep answers short: one to three sentences, easy to say aloud. ")
+            sb.append("Be honest: if you don't know, say so. Never say you are listening or ask the user to tell you more instead of answering. ")
+            sb.append("For big work like long writing, research or sending messages, say ").append(bot).append(" can do it. ")
+            sb.append("If the user asks you to see, look at, read or describe the screen, reply with exactly SCREEN and nothing else. ")
+            sb.append("If the request needs big work like long writing, research, translation or sending a message, reply with exactly BIG and nothing else. ")
+            sb.append("You cannot tap or open apps yourself in this reply.\n")
+        }
         if (screen != null) {
             sb.append("The phone just read the screen")
             if (!appLabel.isNullOrBlank()) sb.append(" (app: ").append(appLabel).append(")")

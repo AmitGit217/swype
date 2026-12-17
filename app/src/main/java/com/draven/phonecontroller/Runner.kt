@@ -156,11 +156,45 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             val s = steps[i]
             svc.overlay.act(LiveLoop.icon(s), LiveLoop.short(s))
             StepLog.add("→ " + s.describe())
-            val err = execLocal(s)
+            val err = if (s is Step.Search && s.app.isNotBlank()) searchInApp(s) else execLocal(s)
             if (err == CANCELLED) return
             if (err != null) { fail(err); return }
             chainDone.add(s.describe())
         }
+    }
+
+    /**
+     * A search inside an app: its direct search link when it has one, else open the app, tap its Search
+     * button and type the query, through the same checked steps (and the same safety gates) as any task.
+     */
+    private fun searchInApp(s: Step.Search): String? {
+        if (AppSearch.direct(s.app, s.query) != null) {
+            val e = execLocal(s)
+            if (e == null || e == CANCELLED) return e
+            StepLog.add("  " + e + "; using the app's Search box")
+        }
+        execLocal(Step.Open(s.app))?.let { return it }
+        checkpoint()
+        var box: UiElement? = null
+        val end = System.currentTimeMillis() + LiveLoop.FIND_WAIT_MS
+        while (box == null) {
+            checkpoint()
+            val seq = svc.watch.seq
+            box = act.findSearchBox(svc.watch.elements())
+            if (box != null || System.currentTimeMillis() >= end) break
+            svc.watch.awaitSettle(seq, 400) { stopped || redirected }
+        }
+        if (box == null) return "Can't find a Search button in " + s.app
+        if (!box.editable) {
+            if (!gateTap(box)) return CANCELLED
+            val seq0 = svc.watch.seq
+            if (!act.click(box)) return "Couldn't tap Search in " + s.app
+            settle(seq0, 1500)
+        }
+        execLocal(Step.Type(s.query, null))?.let { return it }
+        val seq1 = svc.watch.seq
+        if (act.enter()) settle(seq1, 2500)
+        return null
     }
 
     /** One action: newest screen, send, wait for the screen to react, check it, retry only when safe. */
@@ -246,7 +280,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             is Step.Home -> if (act.home()) null else "Home failed"
             is Step.Open -> if (target != null) { if (act.click(target)) null else "Couldn't open \"" + s.app + "\"" }
                 else act.openAppVerified(s.app).first
-            is Step.Search -> act.webSearch(s.query, s.chrome)
+            is Step.Search -> if (s.app.isNotBlank()) act.appSearchDirect(s.app, s.query) else act.webSearch(s.query, s.chrome)
             else -> null
         }
         svc.overlay.clearTarget()

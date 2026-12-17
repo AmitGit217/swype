@@ -12,3 +12,6 @@ screens/*.tmp
 app/src/test/snapshots/
 design-ref/
 app/src/main/assets/*.litertlm
+.voice-cache/
+app/libs/*.aar
+app/src/main/assets/voice/

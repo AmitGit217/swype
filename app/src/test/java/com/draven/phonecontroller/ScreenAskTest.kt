@@ -74,10 +74,13 @@ class ScreenAskTest {
         }
     }
 
-    @Test fun unknownQuestionSaysItCant() {
+    @Test fun unknownQuestionOffersASearchInsteadOfADeadEnd() {
         val o = MiniTalk().respond("do you know where I am", mini, bot, false)
         assertEquals(MiniTalk.Kind.CHAT, o.kind)
-        assertTrue(o.say, o.say.startsWith("I can't answer"))
+        assertEquals("clarify", o.intent)
+        assertTrue(o.say, o.say.endsWith("Google?"))
+        assertEquals(MiniTalk.Kind.MODEL, MiniTalk().respond("do you know where I am", mini, bot, false, modelReady = true).kind)
+        assertEquals(MiniTalk.Kind.BIG, MiniTalk().respond("do you know where I am", mini, bot, false, aiConnected = true).kind)
     }
 
     @Test fun openAppAndBattery() {

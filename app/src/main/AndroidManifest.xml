@@ -6,8 +6,10 @@
     <!-- One-tap "keep Swype awake" so remote control works with the screen off -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Optional "Draven" wake word: on-device only, off until the user turns it on -->
+    <!-- Voice: the call and the optional wake name. Offline, on the phone only; wake name off until turned on -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Voice-call audio mode during the call, so the echo canceller allows talking over the voice (barge-in) -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -36,7 +38,7 @@
         <intent>
             <action android:name="android.intent.action.WEB_SEARCH" />
         </intent>
-        <!-- The Grok Bot app, where Draven's chat lives -->
+        <!-- The Grok Bot app (one of the AIs that can connect) -->
         <package android:name="ai.x.grok.bot" />
     </queries>
 

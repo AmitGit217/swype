@@ -12,10 +12,17 @@ package com.draven.phonecontroller
  * English or Spanish depending on what was said.
  */
 class MiniTalk(private val seed: Int = 0) {
-    enum class Kind { CHAT, COMMAND, BIG, HANGUP }
+    /**
+     * CHAT: say [Out.say]. COMMAND: a phone action ([Out.action]) or plain steps to run ([Out.script] when set, else the text).
+     * BIG: send it to the connected AI. MODEL: ask the on-device model ([LocalModel.decide]), which may act, send it on,
+     * read the screen or answer. HANGUP: say goodbye and end.
+     */
+    enum class Kind { CHAT, COMMAND, BIG, HANGUP, MODEL }
     data class Out(val kind: Kind, val say: String = "", val lang: String = "en", val hangup: Boolean = false, val intent: String = "",
                 /** Local phone action decided here: "search" (arg = query, "" opens Google) or "open" (arg = app). */
-                val action: String = "", val arg: String = "")
+                val action: String = "", val arg: String = "",
+                /** For COMMAND without an action: the plain task [Planner.plan] runs offline (wake name and polite words removed). */
+                val script: String = "")
 
     private data class Turn(val user: String, val kind: Kind, val intent: String, val reply: String)
     private val turns = ArrayDeque<Turn>()
@@ -24,6 +31,8 @@ class MiniTalk(private val seed: Int = 0) {
     /** Last phone command in this call, for short follow-ups ("and WhatsApp", "search again"). */
     private var lastCmdKind = ""
     private var lastCmdTarget = ""
+    /** What to search when the user says "yes" to "Should I search it on Google?". */
+    private var pendingSearch = ""
 
     private fun command(user: String, lang: String, action: String, arg: String, kindName: String = action.ifEmpty { "command" }): Out {
         lastLang = lang
@@ -116,17 +125,55 @@ class MiniTalk(private val seed: Int = 0) {
 
     // ---------- main ----------
 
+    private fun names(mini: String, bot: String) =
+        listOf(bot, mini.removePrefix("Mini ").removePrefix("mini ")).filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+
+    /** Removes a (misheard) wake name said first: "the raven open WhatsApp" -> "open WhatsApp". */
+    private fun stripName(text: String, mini: String, bot: String): String {
+        for (n in names(mini, bot)) {
+            val s = NameVariants.strip(text, n)
+            if (s != text.trim()) return s
+        }
+        // Said at the end ("open WhatsApp Draven"): dropped only when what is left is a clear command,
+        // so "are you Draven" stays a question about the name.
+        for (n in names(mini, bot)) {
+            val s = NameVariants.stripTrailing(text, n)
+            if (s != text.trim() && PhoneCommands.natural(s)?.let { st -> st.isNotEmpty() && st.none { it is Step.NeedsModel } } == true) return s
+        }
+        return text
+    }
+
+    /** Plain runnable steps for a natural command, also with the name said at the end ("open WhatsApp Draven"). */
+    private fun natural(text: String, mini: String, bot: String): String? {
+        fun ok(t: String): Boolean = t.isNotBlank() && PhoneCommands.natural(t).let { it != null && it.isNotEmpty() && it.none { s -> s is Step.NeedsModel } }
+        if (ok(text)) return text.trim()
+        for (n in names(mini, bot)) {
+            val s = NameVariants.stripTrailing(text, n)
+            if (s != text.trim() && ok(s)) return s
+        }
+        return null
+    }
+
     /**
      * @param phoneCanRun true when the mini can run this on the phone itself (taught skill or exact command).
+     * @param modelReady the on-device model is loaded: anything the rules can't place becomes [Kind.MODEL].
+     * @param aiConnected the connected AI is reachable: without a model, anything unplaced becomes [Kind.BIG].
      */
     fun respond(text: String, mini: String, bot: String, phoneCanRun: Boolean, profile: String = "",
-                now: java.util.Calendar = java.util.Calendar.getInstance()): Out {
+                now: java.util.Calendar = java.util.Calendar.getInstance(),
+                modelReady: Boolean = false, aiConnected: Boolean = false): Out {
+        // A misheard wake name first ("the raven", "brave in") is not part of the request.
+        val heard = text
+        @Suppress("NAME_SHADOWING") val text = stripName(heard, mini, bot)
+        val namedOnly = text != heard.trim() && MiniCall.words(text).none { it !in NameVariants.FILLERS }
+        @Suppress("NAME_SHADOWING") val phoneCanRun = phoneCanRun || (text != heard.trim() && Planner.plan(text).let { p -> p.isNotEmpty() && p.none { it is Step.NeedsModel } })
         val w = MiniCall.words(text)
         val t = w.joinToString(" ")
         val lang = language(text)
         val es = lang == "es"
         fun L(en: String, sp: String) = if (es) sp else en
 
+        if (namedOnly) return chat(heard, "name_only", lang, pick(if (es) listOf("¿Sí?", "Sí, dime.", "Aquí estoy, dime.") else listOf("Yes?", "Yes, I'm here.", "Hi, what can I do?")))
         if (t.isEmpty()) return chat(text, "empty", lang, L("Yes? I'm listening.", "¿Sí? Te escucho."))
 
         // A question the mini asked last turn ("What's your name?").
@@ -182,6 +229,13 @@ class MiniTalk(private val seed: Int = 0) {
             return chat(text, "identity", lang, r)
         }
 
+        // A search inside an app ("busca flamenco en YouTube", "play flamenco on YouTube"): plain steps on the phone.
+        PhoneCommands.appSearch(text)?.let { st ->
+            lastCmdKind = ""; lastCmdTarget = ""; lastLang = lang
+            remember(text, Kind.COMMAND, "app_search", "")
+            return Out(Kind.COMMAND, lang = lang, intent = "app_search", script = ModelActions.script(listOf(st)))
+        }
+
         // Web searches are phone actions, also mixed English/Spanish and with speech mistakes.
         // Follow-ups first, so "search again for cats" is not a search for "again for cats".
         PhoneCommands.followUp(text, lastCmdKind, lastCmdTarget)?.let { return command(text, lang, it.kind, it.text, "follow_" + it.kind) }
@@ -191,7 +245,7 @@ class MiniTalk(private val seed: Int = 0) {
         if (phoneCanRun) {
             val open = Planner.plan(PhoneCommands.stripPolite(text)).singleOrNull() as? Step.Open
             if (open != null) { lastCmdKind = "open"; lastCmdTarget = open.app }
-            remember(text, Kind.COMMAND, "command", ""); return Out(Kind.COMMAND, lang = lang)
+            remember(text, Kind.COMMAND, "command", ""); return Out(Kind.COMMAND, lang = lang, script = text.trim())
         }
 
         // Polite or mixed English/Spanish commands the plain check missed ("can you open Chrome", "puedes go back").
@@ -199,7 +253,7 @@ class MiniTalk(private val seed: Int = 0) {
             val open = st.singleOrNull() as? Step.Open
             if (open != null) { lastCmdKind = "open"; lastCmdTarget = open.app }
             remember(text, Kind.COMMAND, "command", "")
-            return Out(Kind.COMMAND, lang = lang, intent = "polite_command")
+            return Out(Kind.COMMAND, lang = lang, intent = "polite_command", script = ModelActions.script(st))
         }
 
         // Follow-ups that depend on the last turns.
@@ -219,6 +273,12 @@ class MiniTalk(private val seed: Int = 0) {
         }
         if (t in setOf("really", "are you sure", "seriously", "de verdad", "en serio", "seguro")) {
             return chat(text, "really", lang, L("Yes, really.", "Sí, de verdad."))
+        }
+        // "Should I search it on Google?" -> "yes".
+        if (prev?.intent == "clarify" && pendingSearch.isNotBlank() && t in setOf("yes", "yeah", "yep", "ok", "okay", "sure", "please",
+                "yes please", "do it", "go ahead", "sí", "si", "vale", "claro", "sí por favor", "si por favor", "dale", "venga", "hazlo")) {
+            val q = pendingSearch; pendingSearch = ""
+            return command(text, lang, "search", q)
         }
         if (t in setOf("yes", "yeah", "yep", "ok", "okay", "sure", "sí", "si", "vale", "claro", "no", "nope")) {
             val yes = t !in setOf("no", "nope")
@@ -291,15 +351,36 @@ class MiniTalk(private val seed: Int = 0) {
             return Out(Kind.BIG, lang = lang)
         }
 
-        // Nothing above matched. Don't pretend with filler ("I'm listening", "what would you like to do"):
-        // say plainly that the mini can't do this one, and name who can help with bigger things.
+        // Nothing above matched. Never a dead end: a natural phone command, else the on-device model, else the
+        // connected AI, else one short question back.
+        natural(text, mini, bot)?.let { script ->
+            val st = PhoneCommands.natural(script)
+            val open = st?.singleOrNull() as? Step.Open
+            if (open != null) { lastCmdKind = "open"; lastCmdTarget = open.app }
+            lastLang = lang
+            remember(text, Kind.COMMAND, "natural_command", "")
+            return Out(Kind.COMMAND, lang = lang, intent = "natural_command", script = st?.let { ModelActions.script(it) } ?: script)
+        }
+        if (modelReady) {
+            lastLang = lang
+            remember(text, Kind.MODEL, "model", "")
+            return Out(Kind.MODEL, lang = lang, intent = "model")
+        }
+        if (aiConnected) {
+            lastLang = lang
+            remember(text, Kind.BIG, "big", "")
+            return Out(Kind.BIG, lang = lang, intent = "big")
+        }
         val asks = text.contains('?') || set.any { it in setOf("what", "whats", "what's", "who", "why", "how", "where", "when", "which",
-            "can", "could", "do", "does", "is", "are", "que", "quien", "como", "donde", "cuando", "cual", "puedes", "sabes") }
-        val r = if (asks) L("I can't answer that one on the phone. " + bot + " can help with bigger questions.",
-                "Esa no la puedo responder en el teléfono. " + bot + " puede ayudar con preguntas más grandes.")
-            else L("I didn't understand that one. You can ask me to read the screen, tell the time or the date, or open an app.",
-                "No entendí eso. Puedes pedirme que lea la pantalla, la hora o la fecha, o que abra una app.")
-        return chat(text, "unclear", lang, r)
+            "does", "is", "are", "que", "qué", "quien", "quién", "como", "cómo", "donde", "dónde", "cuando", "cuándo", "cual", "cuál", "sabes") }
+        if (asks) {
+            pendingSearch = text.trim().trimEnd('?', '.', '!').trimStart('¿', '¡').trim()
+            return chat(text, "clarify", lang, pick(if (es) listOf("Eso no lo sé sin internet. ¿Lo busco en Google?", "No lo sé desde aquí. ¿Quieres que lo busque en Google?")
+                else listOf("I don't know that offline. Should I search it on Google?", "I can't tell from here. Want me to search it on Google?")))
+        }
+        pendingSearch = ""
+        return chat(text, "clarify", lang, pick(if (es) listOf("¿Quieres que abra una app, deslice o busque algo?", "¿Abro una app, deslizo o busco algo?")
+            else listOf("Do you want me to open an app, scroll, or search?", "Should I open an app, scroll, or search for something?")))
     }
 
     companion object {

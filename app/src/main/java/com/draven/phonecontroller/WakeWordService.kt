@@ -18,16 +18,17 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
 /**
- * Wake name: the name of the bot this phone is paired with ("Draven" for Amit). Off until the user turns it on.
+ * Wake name: the name of whichever AI this phone is paired with. Off until the user turns it on.
  *
- * 0.3.3: the big bundled Vosk model is gone, to keep the download small. Listening now uses Android's own
- * speech recognizer (the on-device one when the phone has it; otherwise the phone's default recognizer,
- * which may need internet). Nothing is downloaded by Swype. While it runs there is a quiet icon-only
- * notification (and Android's green microphone dot).
+ * 0.3.9: listens with Swype's own offline engine (raw microphone + Silero VAD + Whisper, see [Ears]); only
+ * stretches of speech are transcribed, on the phone. Speech-recognition variants of the name are accepted
+ * ("raven", "the raven", "brave in" for Draven; see NameVariants). If the offline engine can't start, Android's
+ * speech recognizer is used instead. While it runs there is a quiet icon-only notification (and Android's
+ * green microphone dot).
  * When it hears the name it opens the conversation with the mini agent inside Swype (the default).
  * It does not open the bot's chat app and does not call the full bot.
  */
-class WakeWordService : Service(), RecognitionListener {
+class WakeWordService : Service(), RecognitionListener, Ears.Listener {
     companion object {
         @Volatile var running = false
             private set
@@ -67,6 +68,7 @@ class WakeWordService : Service(), RecognitionListener {
 
     private val main = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
+    private var ears: Ears? = null
     private var onDevice = false
     private var fellBack = false
     private var lastWake = 0L
@@ -83,7 +85,7 @@ class WakeWordService : Service(), RecognitionListener {
         }
         startInForeground()
         if (pausedForCall) { stopSelf(); return START_NOT_STICKY }
-        if (recognizer == null) load()
+        if (recognizer == null && ears == null) load()
         return START_STICKY
     }
 
@@ -124,14 +126,38 @@ class WakeWordService : Service(), RecognitionListener {
 
     private var name = ""
 
-    /** Picks Android's recognizer. No model is bundled or downloaded by Swype. Never crashes if none exists. */
+    /** The offline engine first; Android's recognizer if it can't start. Never crashes if neither exists. */
     private fun load() {
         setState("loading")
         name = Prefs.wakeName(this)
         if (name.isBlank()) {
-            StepLog.add("✗ No wake name yet: pair with your bot or set a name in settings")
+            StepLog.add("✗ No wake name yet: connect an AI or set a name in settings")
             setState("error"); stopSelf(); return
         }
+        if (VoiceModels.bundled(this)) {
+            val e = Ears(this, this).apply { partials = false }
+            if (e.start()) {
+                ears = e
+                mode = "offline"
+                listeningFor = name
+                setState("listening")
+                StepLog.add("🎙 Listening for \"" + name + "\" (offline)")
+                return
+            }
+        }
+        loadAndroid()
+    }
+
+    override fun onFinal(text: String, lang: String) { if (!stopping && text.isNotBlank()) check(text) }
+
+    override fun onEarsError(message: String) {
+        if (stopping) return
+        try { ears?.release() } catch (_: Exception) { }
+        ears = null
+        loadAndroid()
+    }
+
+    private fun loadAndroid() {
         try {
             onDevice = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
             recognizer = when {
@@ -181,6 +207,9 @@ class WakeWordService : Service(), RecognitionListener {
         StepLog.add("🎙 Heard \"" + name + "\" · opening " + Prefs.miniLabel(this))
         // The mini is the default. Saying the name opens the conversation with the mini in Swype.
         pausedForCall = true
+        // Free the microphone first, so the call's own listener gets it.
+        try { ears?.release() } catch (_: Exception) { }
+        ears = null
         openMiniCall(this, MiniCall.requestAfterName(text, name))
         stopSelf()
         return true
@@ -220,6 +249,8 @@ class WakeWordService : Service(), RecognitionListener {
         mode = ""; listeningFor = ""
         try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) { }
         recognizer = null
+        try { ears?.release() } catch (_: Exception) { }
+        ears = null
         setState("off")
         super.onDestroy()
     }

@@ -106,4 +106,88 @@ class MiniTalkTest {
         assertEquals(MiniTalk.Kind.CHAT, o.kind)
         assertEquals("It's 3:05 PM.", o.say)
     }
+
+    // ---------- never a dead end ----------
+
+    private val normal = listOf("Can you scroll Instagram", "scroll en Instagram", "open WhatsApp and scroll", "abre WhatsApp y baja",
+        "abre WhatsApp", "open the WhatsApp app please", "go back", "vuelve atrás", "home", "ve al inicio", "scroll up", "sube",
+        "search for flamenco on YouTube", "busca flamenco en YouTube", "play flamenco on YouTube", "tap Settings", "toca Ajustes",
+        "type hello", "escribe hola", "search penguins", "the raven open WhatsApp", "brave in, scroll Instagram", "raven?",
+        "what's the capital of Peru", "dime algo bonito", "hmm okay whatever", "can you do the thing", "quiero ver fotos de gatos",
+        "do you know where I am", "puedes ayudarme")
+
+    @Test fun neverDeadEnds() {
+        for (model in listOf(false, true)) for (ai in listOf(false, true)) for (q in normal) {
+            val o = MiniTalk().respond(q, mini, bot, false, modelReady = model, aiConnected = ai)
+            for (bad in listOf("didn't understand", "No entendí", "can't answer that one", "no la puedo responder")) {
+                assertFalse(q + " -> " + o.say, o.say.contains(bad, ignoreCase = true))
+            }
+            if (o.kind == MiniTalk.Kind.CHAT) assertTrue(q + " -> empty reply", o.say.isNotBlank())
+        }
+    }
+
+    @Test fun naturalCommandsAreCommands() {
+        for (q in normal.take(20)) {
+            val o = MiniTalk().say(q)
+            assertEquals(q, MiniTalk.Kind.COMMAND, o.kind)
+            if (o.action.isEmpty()) {
+                val p = Planner.plan(o.script)
+                assertTrue(q + " -> " + o.script, p.isNotEmpty() && p.none { it is Step.NeedsModel })
+            }
+        }
+        assertEquals("open Instagram, scroll down", MiniTalk().say("Can you scroll Instagram").script)
+        val yt = MiniTalk().say("busca flamenco en YouTube")
+        assertEquals("app_search", yt.intent)
+        assertEquals(listOf(Step.Search("flamenco", false, "YouTube")), Planner.plan(yt.script))
+        // Plain searches are still the local Google search action.
+        assertEquals("search", MiniTalk().say("search penguins").action)
+    }
+
+    @Test fun misheardWakeNameIsDropped() {
+        val a = MiniTalk().say("the raven open WhatsApp")
+        assertEquals(MiniTalk.Kind.COMMAND, a.kind)
+        assertEquals(listOf(Step.Open("WhatsApp")), Planner.plan(a.script))
+        val b = MiniTalk().say("brave in, scroll Instagram")
+        assertEquals(MiniTalk.Kind.COMMAND, b.kind)
+        assertEquals(listOf(Step.Open("Instagram"), Step.Scroll(true)), Planner.plan(b.script))
+        val c = MiniTalk().say("open WhatsApp Draven")
+        assertEquals(MiniTalk.Kind.COMMAND, c.kind)
+        assertEquals(listOf(Step.Open("WhatsApp")), Planner.plan(c.script))
+        for (q in listOf("raven?", "Draven", "hey raven", "the raven")) {
+            val o = MiniTalk().say(q)
+            assertEquals(q, MiniTalk.Kind.CHAT, o.kind)
+            assertEquals(q, "name_only", o.intent)
+            assertTrue(q + " -> " + o.say, o.say.startsWith("Yes") || o.say.startsWith("Hi"))
+        }
+        val es = MiniTalk().also { it.say("hola") }.say("oye draven")
+        assertEquals("name_only", es.intent)
+        assertTrue(es.say, es.say.startsWith("¿Sí?") || es.say.startsWith("Sí") || es.say.startsWith("Aquí"))
+    }
+
+    @Test fun unplacedGoesToModelThenAiThenOneQuestion() {
+        val q = "can you do the thing"
+        assertEquals(MiniTalk.Kind.MODEL, MiniTalk().respond(q, mini, bot, false, modelReady = true).kind)
+        assertEquals(MiniTalk.Kind.MODEL, MiniTalk().respond(q, mini, bot, false, modelReady = true, aiConnected = true).kind)
+        assertEquals(MiniTalk.Kind.BIG, MiniTalk().respond(q, mini, bot, false, aiConnected = true).kind)
+        val o = MiniTalk().say(q)
+        assertEquals(MiniTalk.Kind.CHAT, o.kind)
+        assertEquals("clarify", o.intent)
+        assertTrue(o.say, o.say.endsWith("?"))
+        val es = MiniTalk().say("dime algo bonito")
+        assertEquals("clarify", es.intent)
+        assertTrue(es.say, es.say.startsWith("¿"))
+        // Commands still win over the model; chat rules still answer first.
+        assertEquals(MiniTalk.Kind.COMMAND, MiniTalk().respond("scroll Instagram", mini, bot, false, modelReady = true).kind)
+        assertEquals(MiniTalk.Kind.CHAT, MiniTalk().respond("how are you", mini, bot, false, modelReady = true).kind)
+    }
+
+    @Test fun yesAfterSearchOfferSearches() {
+        val c2 = MiniTalk()
+        val ask = c2.say("do you know where I am")
+        assertEquals("clarify", ask.intent)
+        val yes = c2.say("yes")
+        assertEquals(MiniTalk.Kind.COMMAND, yes.kind)
+        assertEquals("search", yes.action)
+        assertEquals("do you know where I am", yes.arg)
+    }
 }

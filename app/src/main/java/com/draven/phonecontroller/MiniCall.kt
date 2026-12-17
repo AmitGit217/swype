@@ -43,26 +43,31 @@ object MiniCall {
         }
     }
 
-    /** Did this utterance say the wake name (exact words, or a sound-alike from the recognizer)? */
+    /** Did this utterance say the wake name (exact words, or a sound-alike from the recognizer, see [NameVariants])? */
     fun heardName(text: String, name: String): Boolean {
         val target = WakeMatcher.words(name)
         if (target.isEmpty()) return false
         if (words(text).windowed(target.size).any { it == target }) return true
-        return WakeMatcher.soundsLike(text, name)
+        return NameVariants.matches(text, name)
     }
 
     /**
-     * What was asked besides the name: "Hey Draven, open Chrome" -> "open chrome". Empty when only the name
-     * (plus hey/ok) was said, so the conversation just starts and waits for the request.
+     * What was asked besides the name: "Hey Draven, open Chrome" -> "open chrome", "the raven open WhatsApp" ->
+     * "open whatsapp". Empty when only the name (plus hey/ok) was said, so the conversation just starts and waits.
      */
     fun requestAfterName(text: String, name: String): String {
         val target = WakeMatcher.words(name)
         val w = words(text).toMutableList()
         if (target.isNotEmpty()) {
             var i = 0
+            var found = false
             while (i + target.size <= w.size) {
-                if (w.subList(i, i + target.size) == target) { repeat(target.size) { w.removeAt(i) }; break }
+                if (w.subList(i, i + target.size) == target) { repeat(target.size) { w.removeAt(i) }; found = true; break }
                 i++
+            }
+            if (!found) {
+                val s = NameVariants.strip(w.joinToString(" "), name)
+                if (s != w.joinToString(" ")) return words(s).filter { it !in FILLERS }.joinToString(" ")
             }
         }
         return w.filter { it !in FILLERS }.joinToString(" ")
