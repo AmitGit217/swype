@@ -20,8 +20,7 @@ open class ScreensSnapshot {
 
     /** The connected screen, as MainActivity fills it for a phone paired with an AI called [bot]. */
     private fun connected(v: View, bot: String) {
-        set(v, R.id.status, "Live"); dot(v, R.id.statusDot, R.drawable.dot_accent)
-        set(v, R.id.stateLine, "Ready · Connected to $bot"); dot(v, R.id.stateDot, R.drawable.dot_green)
+        set(v, R.id.stateLine, "Ready · $bot"); dot(v, R.id.stateDot, R.drawable.dot_green)
         v.findViewById<TextView>(R.id.task).hint = "Ask Mini $bot"
         set(v, R.id.remoteLine, "Connected to $bot · encrypted")
         set(v, R.id.wakeLine, "Say “$bot”")
@@ -36,7 +35,6 @@ open class ScreensSnapshot {
     /** First open: step 1 of the two-step setup. */
     @Test fun firstLaunch() {
         val v = paparazzi.inflate<View>(R.layout.activity_main)
-        set(v, R.id.status, "Off"); dot(v, R.id.statusDot, R.drawable.dot_red)
         show(v, R.id.setupBox, true); show(v, R.id.mainBox, false)
         set(v, R.id.setupTitle, "STEP 1 OF 2")
         set(v, R.id.setupStep, "Let Swype see and tap")
@@ -48,9 +46,8 @@ open class ScreensSnapshot {
     /** A brand-new phone, setup done, never paired: the connect icon shows. */
     @Test fun newPhone() {
         val v = paparazzi.inflate<View>(R.layout.activity_main)
-        set(v, R.id.status, "Ready")
         show(v, R.id.setupBox, false); show(v, R.id.mainBox, true); show(v, R.id.connectAi, true)
-        set(v, R.id.stateLine, "Ready · No AI connected"); dot(v, R.id.stateDot, R.drawable.dot_grey)
+        set(v, R.id.stateLine, "Ready · No AI"); dot(v, R.id.stateDot, R.drawable.dot_grey)
         set(v, R.id.remoteLine, "No AI connected")
         set(v, R.id.wakeLine, "Connect an AI first, or set a name below")
         paparazzi.snapshot(v)

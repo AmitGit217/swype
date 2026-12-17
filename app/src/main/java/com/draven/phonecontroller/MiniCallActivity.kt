@@ -164,17 +164,26 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
 
         // The orb: breathes while listening, swells while speaking, still while thinking.
         val orbBox = FrameLayout(this)
+        // Soft radial glow: a warm core that melts into the page, no hard edge.
         orb = View(this).apply {
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(getColor(R.color.accent)) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                gradientType = GradientDrawable.RADIAL_GRADIENT
+                colors = intArrayOf(0xFFFF9A62.toInt(), 0xF2FF8A4C.toInt(), 0x80FF8A4C.toInt(), 0x1FFF8A4C, 0x00FF8A4C)
+                gradientRadius = dp(CallIcons.ORB_DP) * 0.5f
+            }
             alpha = 0.9f
         }
-        orbBox.addView(orb, FrameLayout.LayoutParams(dp(150), dp(150), Gravity.CENTER))
+        orbBox.addView(orb, FrameLayout.LayoutParams(dp(CallIcons.ORB_DP), dp(CallIcons.ORB_DP), Gravity.CENTER))
         root.addView(orbBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        liveLine = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 17f; gravity = Gravity.CENTER; setTextColor(getColor(R.color.muted)); minLines = 1 }
+        liveLine = TextView(this).apply {
+            setTextAppearance(R.style.T_Row); textSize = 17f; gravity = Gravity.CENTER; setTextColor(getColor(R.color.muted))
+            minLines = 1; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         root.addView(liveLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        // Only the last few lines of the conversation.
-        transcript = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 15f; gravity = Gravity.CENTER; maxLines = 6; setLineSpacing(dp(3).toFloat(), 1f) }
+        // The conversation, tucked away: kept up to date, never drawn, so one calm caption line owns the space under the orb.
+        transcript = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 15f; gravity = Gravity.CENTER; maxLines = 6; visibility = View.GONE }
         root.addView(transcript, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10); bottomMargin = dp(14) })
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = getDrawable(R.drawable.bg_field); setPadding(dp(6), dp(4), dp(6), dp(4)); visibility = View.GONE }
@@ -201,14 +210,14 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             setPadding(pad, pad, pad, pad)
             background = if (color == null) getDrawable(R.drawable.btn_round_side) else GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
             if (color != null) imageTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.card))
-            elevation = dp(if (color == null) 2 else 4).toFloat()
+            elevation = dp(if (color == null) 1 else 3).toFloat()
             setOnClickListener { click() }
         }.also { icons.addView(it, LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginStart = dp(CallIcons.GAP_DP); marginEnd = dp(CallIcons.GAP_DP) }) }
         round(R.drawable.ic_keyboard, null, "Type", CallIcons.SIDE_DP) {
             row.visibility = if (row.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (row.visibility == View.VISIBLE) typed.requestFocus()
         }
-        round(R.drawable.ic_stop, getColor(R.color.red), "End", CallIcons.END_DP) { finish() }
+        round(R.drawable.ic_end_call, getColor(R.color.red), "End", CallIcons.END_DP) { finish() }
         round(R.drawable.ic_eye, null, "Read the screen", CallIcons.SIDE_DP) { handle(if (heardLang == "es") "qué hay en la pantalla" else "what's on my screen") }
         root.addView(icons)
         setContentView(root)
@@ -244,13 +253,17 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         lines.addLast((if (who == "You") "› " else "") + text)
         while (lines.size > 4) lines.removeFirst()
         transcript.text = lines.joinToString("\n")
+        // Nothing being said right now: the caption shows the last thing said, one quiet line.
         if (who == "You") liveLine.text = ""
+        if (liveLine.text.isBlank()) showLastLine()
     }
 
-    private fun showLive(text: String) { liveLine.text = if (text.isBlank()) "" else "$text …" }
+    private fun showLive(text: String) { if (text.isBlank()) showLastLine() else liveLine.text = "$text …" }
+
+    private fun showLastLine() { liveLine.text = lines.lastOrNull()?.removePrefix("› ") ?: "" }
 
     private fun state(s: String) {
-        stateLine.text = s + if (speechNote.isBlank()) "" else " · " + speechNote
+        stateLine.text = s // engine notes ("basic voice", "type instead") stay out of the user-facing status
         orbState(when (s) { "Listening" -> "listening"; "Speaking" -> "speaking"; "Thinking", "Working", "Changing course" -> "thinking"; else -> "idle" })
     }
 
@@ -727,7 +740,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         if (speakingText.isNotEmpty() && mouth.speaking) {
             mouth.append(piece)
             speakingText += " " + piece
-            if (lines.isNotEmpty()) { lines.addLast(lines.removeLast() + " " + piece); transcript.text = lines.joinToString("\n") }
+            if (lines.isNotEmpty()) { lines.addLast(lines.removeLast() + " " + piece); transcript.text = lines.joinToString("\n"); if (liveLine.text.isBlank()) showLastLine() }
         } else speak(piece, lang) { listen() }
     }
 

@@ -1,9 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The big round talk button: a dark disc inside a soft accent halo -->
+<!-- The big round talk button: a dark disc inside a soft, fading accent halo (ambient glow, no hard ring). -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#33FF8A4C">
     <item>
         <layer-list>
-            <item><shape android:shape="oval"><solid android:color="@color/accentSoft" /></shape></item>
+            <item>
+                <shape android:shape="oval">
+                    <gradient
+                        android:type="radial"
+                        android:gradientRadius="104dp"
+                        android:startColor="#FFFFE9DB"
+                        android:centerColor="#FFFFE9DB"
+                        android:endColor="#00FFF1E8" />
+                </shape>
+            </item>
             <item android:top="18dp" android:bottom="18dp" android:left="18dp" android:right="18dp">
                 <shape android:shape="oval"><solid android:color="@color/ink" /></shape>
             </item>

@@ -31,8 +31,6 @@ import android.widget.Toast
  */
 class MainActivity : Activity() {
     private lateinit var page: ScrollView
-    private lateinit var status: TextView
-    private lateinit var statusDot: ImageView
     private lateinit var setupBox: View
     private lateinit var setupTitle: TextView
     private lateinit var setupIcon: ImageView
@@ -69,8 +67,6 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         page = findViewById(R.id.page)
-        status = findViewById(R.id.status)
-        statusDot = findViewById(R.id.statusDot)
         setupBox = findViewById(R.id.setupBox)
         setupTitle = findViewById(R.id.setupTitle)
         setupIcon = findViewById(R.id.setupIcon)
@@ -293,27 +289,19 @@ class MainActivity : Activity() {
         val listening = WakeWordService.state == "listening"
         val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
         val paired = Prefs.paired(this)
-        val (dot, label) = when {
-            !on -> R.drawable.dot_red to "Off"
-            busy -> R.drawable.dot_amber to "Working"
-            listening -> R.drawable.dot_accent to "Listening"
-            watching -> R.drawable.dot_accent to "Live"
-            connected -> R.drawable.dot_green to "Connected"
-            else -> R.drawable.dot_green to "Ready"
-        }
-        statusDot.setImageResource(dot)
-        status.text = label
         findViewById<View>(R.id.stop).visibility = if (busy) View.VISIBLE else View.GONE
         findViewById<View>(R.id.connectAi).visibility = if (on && !paired) View.VISIBLE else View.GONE
 
+        // One calm status line under the talk orb (the top bar carries no status chip).
         val (sDot, sLine) = when {
+            !on -> R.drawable.dot_red to "Off"
             busy -> R.drawable.dot_amber to "Working…"
-            listening -> R.drawable.dot_accent to "Listening for “" + Prefs.wakeLabel(this) + "” · tap to stop"
-            watching -> R.drawable.dot_accent to aiCap() + " is watching live"
-            connected -> R.drawable.dot_green to "Ready · Connected to " + ai()
-            !paired -> R.drawable.dot_grey to "Ready · No AI connected"
-            !Prefs.remote(this) -> R.drawable.dot_grey to "Ready · offline"
-            else -> R.drawable.dot_amber to "Ready · Connecting to " + ai() + "…"
+            listening -> R.drawable.dot_accent to "Listening"
+            watching -> R.drawable.dot_accent to "Live · " + ai()
+            connected -> R.drawable.dot_green to "Ready · " + ai()
+            !paired -> R.drawable.dot_grey to "Ready · No AI"
+            !Prefs.remote(this) -> R.drawable.dot_grey to "Ready · Offline"
+            else -> R.drawable.dot_amber to "Connecting…"
         }
         stateDot.setImageResource(sDot)
         stateLine.text = sLine
