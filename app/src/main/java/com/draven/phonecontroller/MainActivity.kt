@@ -105,6 +105,7 @@ class MainActivity : Activity() {
             ControllerService.instance?.stopTask() ?: toast("Nothing running")
         }
         findViewById<View>(R.id.voice).setOnClickListener { voice() }
+        findViewById<View>(R.id.callMini).setOnClickListener { startActivity(Intent(this, MiniCallActivity::class.java)) }
         findViewById<View>(R.id.clearLog).setOnClickListener { StepLog.clear() }
         toggle(R.id.examplesToggle, R.id.examples)
         toggle(R.id.settingsToggle, R.id.settingsBox)
@@ -213,7 +214,7 @@ class MainActivity : Activity() {
         ControllerService.onRemoteState = remoteListener
         ControllerService.instance?.mini?.onChange = remoteListener
         WakeWordService.onState = wakeListener
-        if (Prefs.wake(this) && !WakeWordService.running && micGranted()) WakeWordService.start(this)
+        if (Prefs.wake(this) && !WakeWordService.running && !WakeWordService.pausedForCall && micGranted()) WakeWordService.start(this)
         if (serviceOn()) { Prefs.autoRemote(this); ControllerService.instance?.refreshRemote() }
         refreshLog()
         refreshStatus()
@@ -295,6 +296,7 @@ class MainActivity : Activity() {
         val mini = Prefs.miniLabel(this)
         findViewById<TextView>(R.id.miniName).text = mini
         findViewById<TextView>(R.id.miniTitle).text = mini
+        findViewById<Button>(R.id.callMini).text = "Call " + mini
         task.hint = "Ask " + mini
         modelLine.text = if (cfg.provider == Provider.DEMO) "Works offline" else cfg.provider.label.substringBefore(" (")
         val jobs = MiniQueue.parse(Prefs.miniJobs(this))

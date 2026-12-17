@@ -205,6 +205,7 @@ class ControllerService : AccessibilityService() {
         "teach" -> mini.teach(req.args)
         "forget" -> mini.forget(req.args)
         "mini" -> mini.status()
+        "mini_profile" -> mini.profile(req.args)
         "cancel_job" -> mini.cancel(req.args)
         "claim" -> mini.claim(req.args)
         "unwatch" -> { live.unwatch(); main.post { onRemoteState?.invoke() }; JSONObject().put("watching", false) }

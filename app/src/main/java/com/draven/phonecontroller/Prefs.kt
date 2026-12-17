@@ -69,12 +69,23 @@ object Prefs {
      * connects (and may change it with the set_wake_name tool); the user can override it in settings.
      */
     fun botName(c: Context) = p(c).getString("botName", "")!!.trim()
-    fun setBotName(c: Context, v: String) = p(c).edit().putString("botName", WakeMatcher.cleanName(v)).apply()
+    fun setBotName(c: Context, v: String) {
+        val n = WakeMatcher.cleanName(v)
+        // A different bot: the previous bot's mini profile no longer applies.
+        if (n.isNotBlank() && botName(c).isNotBlank() && n != botName(c)) setMiniProfile(c, "")
+        p(c).edit().putString("botName", n).apply()
+    }
     fun wakeNameOverride(c: Context) = p(c).getString("wakeName", "")!!.trim()
     fun setWakeNameOverride(c: Context, v: String) = p(c).edit().putString("wakeName", WakeMatcher.cleanName(v)).apply()
     /** The paired bot's display name ("Draven"), or "your bot" before it has said its name. */
     fun botLabel(c: Context) = botName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }.ifBlank { "your bot" }
     /** The small on-phone version of whichever bot is connected: "Mini Draven", or "Mini agent" before any bot named itself. */
+    /**
+     * Short profile the connected bot gave its mini copy: brief instructions (how it talks, what it does).
+     * Stored on the phone; replaced when the connected bot sends a new one or a different bot connects.
+     */
+    fun miniProfile(c: Context) = p(c).getString("miniProfile", "")!!.trim()
+    fun setMiniProfile(c: Context, v: String) = p(c).edit().putString("miniProfile", v.trim().take(600)).apply()
     fun miniLabel(c: Context) = if (botName(c).isBlank()) "Mini agent" else "Mini " + botLabel(c)
     fun wakeLabel(c: Context) = wakeName(c).split(' ').joinToString(" ") { it.replaceFirstChar { ch -> ch.uppercase() } }
 

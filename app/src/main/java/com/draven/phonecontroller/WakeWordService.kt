@@ -9,24 +9,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
-import org.vosk.LibVosk
-import org.vosk.LogLevel
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
-import org.vosk.android.StorageService
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 
 /**
- * Wake word, fully on the phone: the name of the bot this phone is paired with ("Draven" for Amit).
- * Off until the user turns it on.
+ * Wake name: the name of the bot this phone is paired with ("Draven" for Amit). Off until the user turns it on.
  *
- * Uses Vosk (Apache 2.0) with a small offline English model bundled in the app. When the name is in the
- * model's dictionary the recognizer only knows the name (precise); otherwise it listens free-form and
- * matches a sound-alike key (less precise). Audio never leaves the phone and no service is paid. While it
- * runs there is a persistent notification with a Stop button (and Android's own green microphone dot).
- * When it hears the name it opens the bot's chat app (default: Grok Bot) and tells a watching bot.
+ * 0.3.3: the big bundled Vosk model is gone, to keep the download small. Listening now uses Android's own
+ * speech recognizer (the on-device one when the phone has it; otherwise the phone's default recognizer,
+ * which may need internet). Nothing is downloaded by Swype. While it runs there is a quiet icon-only
+ * notification (and Android's green microphone dot).
+ * When it hears the name it opens the conversation with the mini agent inside Swype (the default).
+ * It does not open the bot's chat app and does not call the full bot.
  */
 class WakeWordService : Service(), RecognitionListener {
     companion object {
@@ -35,13 +34,13 @@ class WakeWordService : Service(), RecognitionListener {
         @Volatile var state = "off"
             private set
         @Volatile var onState: (() -> Unit)? = null
-        /** "precise" (name in the dictionary) or "approximate" (sound-alike matching), once listening. */
+        /** "on-device" or "system" speech recognizer, once listening. */
         @Volatile var mode = ""
             private set
         @Volatile var listeningFor = ""
             private set
-        /** Minimum-importance channel: silent, no status-bar icon, folded at the bottom of the shade. A new id
-         *  because Android never lowers the importance of a channel that already exists ("wake" was LOW). */
+        /** True while the mini conversation is open, so the two don't fight over the microphone. */
+        @Volatile var pausedForCall = false
         private const val CHANNEL = "wake_quiet"
         private const val OLD_CHANNEL = "wake"
         private const val NOTE_ID = 42
@@ -56,16 +55,23 @@ class WakeWordService : Service(), RecognitionListener {
 
         /** Restarts listening with a new name, if it is on. */
         fun restartIfRunning(c: Context) { if (running) { stop(c); start(c) } }
+
+        /** Opens the conversation with the mini inside Swype. */
+        fun openMiniCall(c: Context, request: String = "") {
+            val i = Intent(c, MiniCallActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MiniCallActivity.EXTRA_REQUEST, request)
+            try { c.startActivity(i) } catch (e: Exception) { StepLog.add("✗ Couldn't open the mini conversation: " + (e.message ?: "")) }
+        }
     }
 
-    /** Direct binding to Vosk's dictionary lookup (not exposed by the Java wrapper). */
-    private interface VoskDict : com.sun.jna.Library {
-        fun vosk_model_find_word(model: com.sun.jna.Pointer, word: String): Int
-    }
-
-    private var model: Model? = null
-    private var speech: SpeechService? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var onDevice = false
+    private var fellBack = false
     private var lastWake = 0L
+    private var stopping = false
+    private var errors = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -76,7 +82,8 @@ class WakeWordService : Service(), RecognitionListener {
             return START_NOT_STICKY
         }
         startInForeground()
-        if (speech == null && model == null) load()
+        if (pausedForCall) { stopSelf(); return START_NOT_STICKY }
+        if (recognizer == null) load()
         return START_STICKY
     }
 
@@ -98,7 +105,6 @@ class WakeWordService : Service(), RecognitionListener {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(this)
         // Icon only: no title, no text, no action label, no time. Tapping it opens Swype (the off switch is there).
-        // Android / One UI may still print the app name in the header, or its own "Swype is running" line.
         val n = b.setSmallIcon(R.drawable.ic_mic)
             .setOngoing(true)
             .setShowWhen(false)
@@ -116,87 +122,105 @@ class WakeWordService : Service(), RecognitionListener {
         running = true
     }
 
+    private var name = ""
+
+    /** Picks Android's recognizer. No model is bundled or downloaded by Swype. Never crashes if none exists. */
     private fun load() {
         setState("loading")
-        try { LibVosk.setLogLevel(LogLevel.WARNINGS) } catch (_: Throwable) { }
-        StorageService.unpack(this, "model-en-us", "model",
-            { m -> model = m; listen() },
-            { e -> StepLog.add("✗ Wake word model failed: " + (e.message ?: "")); setState("error"); stopSelf() })
-    }
-
-    private var name = ""
-    private var precise = true
-
-    private fun inDictionary(m: Model, words: List<String>): Boolean = try {
-        val lib = com.sun.jna.Native.load("vosk", VoskDict::class.java)
-        words.all { lib.vosk_model_find_word(m.pointer, it) >= 0 }
-    } catch (_: Throwable) { true } // can't check: assume yes (grammar mode)
-
-    private fun listen() {
         name = Prefs.wakeName(this)
         if (name.isBlank()) {
             StepLog.add("✗ No wake name yet: pair with your bot or set a name in settings")
             setState("error"); stopSelf(); return
         }
         try {
-            val m = model!!
-            precise = inDictionary(m, WakeMatcher.words(name))
-            val rec = if (precise) Recognizer(m, 16000f, WakeMatcher.grammar(name)) else Recognizer(m, 16000f)
-            rec.setWords(true)
-            speech = SpeechService(rec, 16000f).also { it.startListening(this) }
-            mode = if (precise) "precise" else "approximate"
-            listeningFor = name
-            setState("listening")
-            StepLog.add("🎙 Listening for \"" + name + "\"" + if (precise) "" else " (approximate: name not in the offline dictionary)")
-        } catch (e: Exception) {
-            StepLog.add("✗ Can't use the microphone: " + (e.message ?: ""))
-            setState("error")
-            stopSelf()
+            onDevice = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+            recognizer = when {
+                onDevice -> SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                SpeechRecognizer.isRecognitionAvailable(this) -> SpeechRecognizer.createSpeechRecognizer(this)
+                else -> null
+            }
+        } catch (e: Throwable) { recognizer = null }
+        if (recognizer == null) {
+            StepLog.add("✗ No speech recognizer on this phone, so the wake name can't listen")
+            setState("error"); stopSelf(); return
         }
+        recognizer!!.setRecognitionListener(this)
+        mode = if (onDevice) "on-device" else "system"
+        listeningFor = name
+        setState("listening")
+        StepLog.add("🎙 Listening for \"" + name + "\" (" + mode + " speech recognizer)")
+        listenSoon(200)
     }
 
-    override fun onResult(hypothesis: String?) { check(hypothesis) }
-    override fun onFinalResult(hypothesis: String?) { check(hypothesis) }
-    override fun onPartialResult(hypothesis: String?) {}
-    override fun onError(exception: Exception?) { StepLog.add("✗ Wake word: " + (exception?.message ?: "error")); setState("error") }
-    override fun onTimeout() {}
+    private fun listenSoon(delay: Long) {
+        main.removeCallbacks(listenRun)
+        if (!stopping) main.postDelayed(listenRun, delay)
+    }
 
-    private fun check(h: String?) {
-        if (h == null) return
-        val hit = if (precise) WakeMatcher.isWake(h, name)
-        else WakeMatcher.soundsLike(try { org.json.JSONObject(h).optString("text") } catch (_: Exception) { "" }, name)
-        if (!hit) return
+    private val listenRun = Runnable {
+        if (stopping || pausedForCall) return@Runnable
+        val r = recognizer ?: return@Runnable
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
+            .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+        try { r.startListening(i) } catch (e: Exception) { listenSoon(1500) }
+    }
+
+    private fun heard(b: Bundle?): String? {
+        val list = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return null
+        return list.firstOrNull { MiniCall.heardName(it, name) } ?: list.firstOrNull()
+    }
+
+    private fun check(text: String?): Boolean {
+        if (text == null || !MiniCall.heardName(text, name)) return false
         val now = System.currentTimeMillis()
-        if (now - lastWake < 4000) return
+        if (now - lastWake < 4000) return true
         lastWake = now
-        StepLog.add("🎙 Heard \"" + name + "\"")
-        ControllerService.instance?.onWake()
-        comeUp()
+        StepLog.add("🎙 Heard \"" + name + "\" · opening " + Prefs.miniLabel(this))
+        // The mini is the default. Saying the name opens the conversation with the mini in Swype.
+        pausedForCall = true
+        openMiniCall(this, MiniCall.requestAfterName(text, name))
+        stopSelf()
+        return true
     }
 
-    /**
-     * Opens the bot's chat app (default Grok Bot). With the controller on, it opens it verified and taps the
-     * app's "start voice chat" button if wake-call is on. Otherwise it only launches it (or Swype itself).
-     */
-    private fun comeUp() {
-        val svc = ControllerService.instance
-        if (svc != null && packageManager.getLaunchIntentForPackage(Prefs.chatApp(this)) != null) {
-            svc.comeUpAndCall(Prefs.chatApp(this), Prefs.wakeCall(this)); return
+    override fun onPartialResults(partialResults: Bundle?) { heard(partialResults)?.let { if (MiniCall.heardName(it, name)) check(it) } }
+    override fun onResults(results: Bundle?) { errors = 0; if (!check(heard(results))) listenSoon(150) }
+    override fun onError(error: Int) {
+        if (stopping) return
+        if (onDevice && !fellBack && error in setOf(SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, 12, 13)) {
+            // On-device recognition has no language pack here: use the phone's default recognizer instead.
+            fellBack = true; onDevice = false
+            try { recognizer?.destroy() } catch (_: Exception) { }
+            recognizer = try { SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(this) } } catch (_: Throwable) { null }
+            mode = "system"
+            if (recognizer == null) { setState("error"); stopSelf(); return }
+            listenSoon(200); return
         }
-        val i = packageManager.getLaunchIntentForPackage(Prefs.chatApp(this)) ?: Intent(this, MainActivity::class.java)
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-        try { startActivity(i) } catch (e: Exception) { StepLog.add("✗ Couldn't open the chat: " + (e.message ?: "")) }
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            StepLog.add("✗ Wake name needs the microphone"); setState("error"); stopSelf(); return
+        }
+        errors++
+        // No speech / timeout are normal while nobody talks. Back off a little if errors keep coming.
+        listenSoon(if (errors > 5) 1500 else 250)
     }
+    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onDestroy() {
+        stopping = true
+        main.removeCallbacks(listenRun)
         running = false
         mode = ""; listeningFor = ""
-        try { speech?.stop(); speech?.shutdown() } catch (_: Exception) { }
-        speech = null
-        try { model?.close() } catch (_: Exception) { }
-        model = null
+        try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) { }
+        recognizer = null
         setState("off")
-        StepLog.add("🎙 Stopped listening")
         super.onDestroy()
     }
 }

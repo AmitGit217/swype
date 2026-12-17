@@ -1,0 +1,354 @@
+package com.draven.phonecontroller
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import java.util.Locale
+
+/**
+ * Voice conversation with the mini agent, inside Swype. The mini is the default: this is where saying the
+ * connected bot's name takes the user, and where the Call button leads.
+ *
+ * Low delay, on the phone:
+ * - Speech comes from Android's recognizer (on-device when the phone has it). Partial results are used: when a
+ *   partial is already something the mini can answer by itself and stays the same for a moment, the mini acts
+ *   without waiting for the recognizer's end-of-speech silence.
+ * - Answers are decided on the phone (small talk, taught skills, exact commands) and spoken at once with the
+ *   phone's text-to-speech, preferring a voice stored on the phone.
+ * - The connected bot is contacted only when the mini can't do the request itself; then it says so right away.
+ * No cloud AI is called for the conversation, and no model is bundled.
+ */
+class MiniCallActivity : Activity(), RecognitionListener {
+    companion object {
+        const val EXTRA_REQUEST = "request"
+        @Volatile var open = false
+            private set
+        private const val MIC = 11
+        /** A partial result that the mini understands and that doesn't change for this long is acted on. */
+        private const val PARTIAL_STABLE_MS = 450L
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var title: TextView
+    private lateinit var stateLine: TextView
+    private lateinit var transcript: TextView
+    private lateinit var scroll: ScrollView
+    private lateinit var typed: EditText
+
+    private var recognizer: SpeechRecognizer? = null
+    private var onDevice = false
+    private var fellBack = false
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ended = false
+    private var listening = false
+    private var busyTurn = false
+    private var turn = 0
+    private var utteranceSeq = 0
+    private var afterSpeak: (() -> Unit)? = null
+    private var pendingFirst: String? = null
+    private var lastPartial = ""
+    private val partialCommit = Runnable { commitPartial() }
+    private var speechNote = ""
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        open = true
+        WakeWordService.pausedForCall = true
+        WakeWordService.stop(this)
+        if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
+        buildUi()
+        pendingFirst = intent?.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null }
+        tts = TextToSpeech(this) { st -> main.post { onTtsReady(st) } }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC)
+        else setupRecognizer()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val req = intent.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null } ?: return
+        handle(req)
+    }
+
+    private fun mini() = Prefs.miniLabel(this)
+    private fun bot() = Prefs.botLabel(this).replaceFirstChar { it.uppercase() }
+
+    private fun buildUi() {
+        val d = resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(getColor(R.color.page))
+            setPadding(dp(20), dp(24), dp(20), dp(20))
+        }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        head.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+        title = TextView(this).apply { setTextAppearance(R.style.T_Title); text = mini(); textSize = 22f }
+        stateLine = TextView(this).apply { setTextAppearance(R.style.T_Label); text = "Starting…" }
+        names.addView(title); names.addView(stateLine)
+        head.addView(names)
+        root.addView(head)
+
+        transcript = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 16f; setLineSpacing(dp(4).toFloat(), 1f) }
+        scroll = ScrollView(this).apply { addView(transcript) }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(18) })
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = getDrawable(R.drawable.bg_field); setPadding(dp(6), dp(4), dp(6), dp(4)) }
+        typed = EditText(this).apply { hint = "Or type"; background = null; setPadding(dp(10), 0, dp(8), 0); setTextColor(getColor(R.color.ink)) }
+        row.addView(typed, LinearLayout.LayoutParams(0, dp(46), 1f))
+        row.addView(Button(this).apply {
+            text = "Send"; setTextAppearance(R.style.Btn_Soft); background = getDrawable(R.drawable.btn_soft)
+            setOnClickListener { val t = typed.text.toString().trim(); if (t.isNotEmpty()) { typed.setText(""); handle(t) } }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)))
+        root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(Button(this).apply {
+            text = "End"; setTextAppearance(R.style.Btn_Primary); background = getDrawable(R.drawable.btn_stop)
+            setTextColor(getColor(R.color.red))
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { topMargin = dp(12) })
+        setContentView(root)
+    }
+
+    private fun addLine(who: String, text: String) {
+        transcript.append((if (transcript.text.isEmpty()) "" else "\n\n") + who + ": " + text)
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun state(s: String) { stateLine.text = s + if (speechNote.isBlank()) "" else " · " + speechNote }
+
+    // ---------- speech out ----------
+
+    private fun onTtsReady(st: Int) {
+        ttsReady = st == TextToSpeech.SUCCESS
+        if (ttsReady) {
+            val t = tts!!
+            try { if (t.setLanguage(Locale.getDefault()) < 0) t.setLanguage(Locale.US) } catch (_: Exception) { }
+            // Prefer a voice stored on the phone, so speaking doesn't wait for the network.
+            try {
+                val lang = t.voice?.locale?.language ?: Locale.getDefault().language
+                val local: Voice? = t.voices?.filter { !it.isNetworkConnectionRequired && it.locale.language == lang }
+                    ?.minByOrNull { it.latency }
+                if (local != null) t.voice = local
+            } catch (_: Exception) { }
+            t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+                override fun onDone(id: String?) { main.post { spoken(id) } }
+                @Deprecated("Deprecated in Java") override fun onError(id: String?) { main.post { spoken(id) } }
+            })
+        }
+        val first = pendingFirst
+        pendingFirst = null
+        if (first != null) { addLine("You", first); handle(first) }
+        else speak("Hi, I'm " + mini() + ". I'm here.") { listen() }
+    }
+
+    private fun speak(text: String, then: (() -> Unit)? = null) {
+        if (ended) return
+        stopListening()
+        addLine(mini(), text)
+        afterSpeak = then
+        if (!ttsReady) { main.postDelayed({ spoken(null) }, 300); return }
+        val id = "u" + (++utteranceSeq)
+        state("Speaking")
+        if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) spoken(id)
+    }
+
+    private fun spoken(id: String?) {
+        if (ended) return
+        val f = afterSpeak
+        afterSpeak = null
+        if (f != null) f() else if (!busyTurn) listen()
+    }
+
+    // ---------- speech in ----------
+
+    private fun setupRecognizer() {
+        try {
+            onDevice = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+            recognizer = when {
+                onDevice -> SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                SpeechRecognizer.isRecognitionAvailable(this) -> SpeechRecognizer.createSpeechRecognizer(this)
+                else -> null
+            }
+        } catch (_: Throwable) { recognizer = null }
+        speechNote = when { recognizer == null -> "no speech recognizer, type instead"; onDevice -> "on-device speech"; else -> "phone speech service" }
+        recognizer?.setRecognitionListener(this)
+    }
+
+    private fun listen() {
+        if (ended || busyTurn) return
+        val r = recognizer ?: run { state("Type your request"); return }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { state("Needs the microphone"); return }
+        lastPartial = ""
+        main.removeCallbacks(partialCommit)
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
+            .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // Shorter silence before the recognizer decides the user finished (a hint; the recognizer may ignore it).
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 600L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
+        try { r.startListening(i); listening = true; state("Listening") } catch (_: Exception) { state("Couldn't listen") }
+    }
+
+    private fun stopListening() {
+        main.removeCallbacks(partialCommit)
+        if (listening) { try { recognizer?.cancel() } catch (_: Exception) { } }
+        listening = false
+    }
+
+    private fun best(b: Bundle?): String? = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()?.ifBlank { null }
+
+    /** True when the mini can answer this by itself, so it is safe to act on a partial result. */
+    private fun localOnly(text: String): Boolean {
+        val t = clean(text)
+        if (t.isBlank()) return false
+        if (MiniCall.isHangup(t) || MiniCall.smallTalk(t, mini(), bot()) != null) return true
+        val svc = ControllerService.instance ?: return false
+        return MiniBrains.plan(t, svc.mini.skills()) is MiniPlan.Run
+    }
+
+    /** Drop the wake name if the user repeats it inside the conversation. */
+    private fun clean(text: String): String {
+        val name = Prefs.wakeName(this)
+        return if (name.isNotBlank() && MiniCall.heardName(text, name)) MiniCall.requestAfterName(text, name) else text.trim()
+    }
+
+    private fun commitPartial() {
+        val p = lastPartial
+        if (ended || busyTurn || !listening || p.isBlank() || !localOnly(p)) return
+        turn++
+        stopListening()
+        addLine("You", p)
+        handle(p, heard = true)
+    }
+
+    override fun onPartialResults(partialResults: Bundle?) {
+        val p = best(partialResults) ?: return
+        if (busyTurn || ended) return
+        if (p == lastPartial) return
+        lastPartial = p
+        main.removeCallbacks(partialCommit)
+        if (localOnly(p)) main.postDelayed(partialCommit, PARTIAL_STABLE_MS)
+    }
+
+    override fun onResults(results: Bundle?) {
+        listening = false
+        main.removeCallbacks(partialCommit)
+        if (ended || busyTurn) return
+        val t = best(results)
+        if (t == null) { listen(); return }
+        addLine("You", t)
+        handle(t, heard = true)
+    }
+
+    override fun onError(error: Int) {
+        listening = false
+        main.removeCallbacks(partialCommit)
+        if (ended || busyTurn) return
+        if (onDevice && !fellBack && error in setOf(SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, 12, 13)) {
+            fellBack = true; onDevice = false
+            try { recognizer?.destroy() } catch (_: Exception) { }
+            recognizer = try { SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(this) } } catch (_: Throwable) { null }
+            speechNote = if (recognizer == null) "no speech recognizer, type instead" else "phone speech service"
+        }
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { state("Needs the microphone"); return }
+        main.postDelayed({ listen() }, if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 600 else 200)
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {}
+    override fun onBeginningOfSpeech() {}
+    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onBufferReceived(buffer: ByteArray?) {}
+    override fun onEndOfSpeech() {}
+    override fun onEvent(eventType: Int, params: Bundle?) {}
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == MIC) setupRecognizer()
+    }
+
+    // ---------- the mini answers ----------
+
+    private fun handle(raw: String, heard: Boolean = false) {
+        if (ended) return
+        turn++
+        stopListening()
+        try { tts?.stop() } catch (_: Exception) { }
+        val text = clean(raw)
+        if (text.isBlank()) { speak("Yes? I'm listening.") { listen() }; return }
+        if (MiniCall.isHangup(text)) { busyTurn = true; speak("Bye.") { finish() }; return }
+        MiniCall.smallTalk(text, mini(), bot())?.let { s ->
+            val said = if (s != "PROFILE") s else Prefs.miniProfile(this).ifBlank { bot() + " hasn't given me instructions yet." }
+            speak(said) { listen() }; return
+        }
+
+        val svc = ControllerService.instance
+        if (svc == null) { speak(MiniCall.reply("no_controller", "", bot(), false)) { listen() }; return }
+        val myTurn = turn
+        busyTurn = true
+        state("Thinking")
+        val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
+        val before = svc.taskCount
+        // On the phone only: taught skills and exact commands. Never a cloud model. Otherwise kept for the bot.
+        val outcome = svc.mini.askOnPhone(text, "call")
+        when (outcome) {
+            "running" -> {
+                val readOnly = Planner.plan(text).let { s -> s.isNotEmpty() && s.all { it is Step.ReadScreen } }
+                Thread({
+                    val start = System.currentTimeMillis()
+                    Thread.sleep(120)
+                    var acked = false
+                    while (svc.isBusy() && System.currentTimeMillis() - start < 60_000) {
+                        if (!acked && System.currentTimeMillis() - start > 900) { acked = true; main.post { if (turn == myTurn) state("Working…") } }
+                        Thread.sleep(60)
+                    }
+                    val result = if (svc.taskCount >= before) svc.lastResult else ""
+                    val said = if (readOnly && result.startsWith("✓")) {
+                        val screen = try { PhoneActions(svc).readScreen() } catch (_: Exception) { "" }
+                        if (screen.isBlank()) "I can't read anything on the screen." else "The screen says: " + screen.replace("\n", ", ").take(300)
+                    } else MiniCall.reply("running", result, bot(), connected)
+                    main.post { if (!ended && turn == myTurn) { busyTurn = false; speak(said) { listen() } } }
+                }, "mini-call-wait").start()
+            }
+            else -> {
+                busyTurn = false
+                speak(MiniCall.reply(outcome, "", bot(), connected)) { listen() }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        ended = true
+        open = false
+        main.removeCallbacksAndMessages(null)
+        try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) { }
+        try { tts?.stop(); tts?.shutdown() } catch (_: Exception) { }
+        WakeWordService.pausedForCall = false
+        if (Prefs.wake(this)) try { WakeWordService.start(this) } catch (_: Exception) { }
+        super.onDestroy()
+    }
+}

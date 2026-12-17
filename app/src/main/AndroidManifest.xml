@@ -21,7 +21,13 @@
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
-        <!-- The Grok Bot app, where Draven's chat lives (the wake word opens it) -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <!-- The Grok Bot app, where Draven's chat lives -->
         <package android:name="ai.x.grok.bot" />
     </queries>
 
@@ -67,6 +73,14 @@
                 <action android:name="com.draven.phonecontroller.STOP" />
             </intent-filter>
         </receiver>
+
+        <activity
+            android:name=".MiniCallActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:windowSoftInputMode="adjustResize" />
 
         <service
             android:name=".WakeWordService"

@@ -80,7 +80,7 @@ class MiniAgent(private val svc: ControllerService) {
     fun status(): JSONObject {
         val js = jobs()
         return JSONObject().put("name", name()).put("brains", JSONArray(MiniBrains.chain.map { it.label }))
-            .put("offline", true).put("skills", JSONArray(skills().map { it.toJson() }))
+            .put("offline", true).put("profile", Prefs.miniProfile(svc)).put("skills", JSONArray(skills().map { it.toJson() }))
             .put("jobs", JSONArray(js.takeLast(25).map { it.toJson() }))
             .put("for_bot", JSONArray(js.filter { it.status == Job.FOR_BOT }.map { it.toJson() }))
             .put("running", currentJob ?: JSONObject.NULL)
@@ -115,6 +115,38 @@ class MiniAgent(private val svc: ControllerService) {
         StepLog.add("📤 " + name() + " kept this for " + Prefs.botLabel(svc) + (if (online) "" else " (offline; sent when it connects)") + ": " + task.take(60))
         svc.pushForBot(job)
         return "for_bot"
+    }
+
+    /**
+     * Voice conversation with the mini: like ask(), but never uses a cloud/user model. Taught skills and exact
+     * commands run here on the phone; anything else is kept and pushed for the connected bot.
+     */
+    fun askOnPhone(task: String, source: String): String {
+        val plan = MiniBrains.plan(task, skills())
+        if (plan is MiniPlan.Run) {
+            if (plan.via.startsWith("skill:")) StepLog.add("🧠 " + name() + " · skill \"" + plan.via.removePrefix("skill:") + "\"")
+            return if (svc.runTask(plan.script, source)) "running" else "busy"
+        }
+        val job = Job(newId(), task, source, Job.FOR_BOT, "", System.currentTimeMillis(), 0, 0)
+        synchronized(lock) { save(MiniQueue.add(jobs(), job)) }
+        val online = ControllerService.remoteState == "connected"
+        StepLog.add("📤 " + name() + " kept this for " + Prefs.botLabel(svc) + (if (online) "" else " (offline; sent when it connects)") + ": " + task.take(60))
+        svc.pushForBot(job)
+        return "for_bot"
+    }
+
+    /**
+     * The connected bot sets the mini's short profile: {"instructions": "..."}; optional "name" renames the bot.
+     * {"clear": true} removes it. Kept on the phone, at most 600 characters. No model is involved.
+     */
+    fun profile(args: JSONObject): JSONObject {
+        val n = WakeMatcher.cleanName(args.optString("name", ""))
+        if (n.isNotBlank() && n != Prefs.botName(svc)) { Prefs.setBotName(svc, n); Prefs.setMiniProfile(svc, "") }
+        if (args.optBoolean("clear", false)) Prefs.setMiniProfile(svc, "")
+        else if (args.has("instructions")) Prefs.setMiniProfile(svc, args.optString("instructions", ""))
+        StepLog.add("🪪 " + name() + " profile " + (if (Prefs.miniProfile(svc).isBlank()) "cleared" else "updated") + " by " + Prefs.botLabel(svc))
+        onChange?.let { main.post(it) }
+        return JSONObject().put("mini", name()).put("bot_name", Prefs.botName(svc)).put("instructions", Prefs.miniProfile(svc))
     }
 
     // ---------- the loop ----------
