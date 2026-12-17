@@ -283,6 +283,46 @@ class PhoneActions(private val svc: ControllerService) {
         return if (seen.isEmpty()) "(nothing readable)" else seen.joinToString("\n").take(4000)
     }
 
+    class ScreenRead(val appPackage: String, val appLabel: String, val lines: List<String>, val onlyThisApp: Boolean)
+
+    /**
+     * Reads what is on the screen for the mini call. The call screen itself is usually in front, so when another
+     * app's window is visible behind or beside it, that app is read instead. Password fields are never read.
+     */
+    fun readScreenForCall(): ScreenRead {
+        val wins = ArrayList<Pair<String, AccessibilityNodeInfo>>()
+        try {
+            svc.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedWith(compareByDescending<AccessibilityWindowInfo> { it.layer })
+                .forEach { w -> w.root?.let { r -> wins.add((r.packageName?.toString() ?: "") to r) } }
+        } catch (_: Exception) { }
+        if (wins.isEmpty()) svc.rootInActiveWindow?.let { wins.add((it.packageName?.toString() ?: "") to it) }
+        val me = svc.packageName
+        val others = wins.filter { it.first != me && it.first.isNotBlank() }
+        val pick = if (others.isNotEmpty()) others else wins
+        val lines = ArrayList<String>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 45 || lines.size >= 200) return
+            if (n.isVisibleToUser) {
+                val t = n.text?.toString()?.trim().orEmpty()
+                val d = n.contentDescription?.toString()?.trim().orEmpty()
+                val v = if (t.isNotBlank()) t else d
+                if (v.isNotBlank()) lines.add(if (n.isPassword) "(password field)" else v)
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        pick.forEach { walk(it.second, 0) }
+        val pkg = pick.firstOrNull()?.first ?: ""
+        val label = try {
+            val pm = svc.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Exception) { pkg }
+        return ScreenRead(pkg, label, lines, others.isEmpty() && pkg == me)
+    }
+
+    /** Label of the app in front (not this call, when another app window is visible). */
+    fun foregroundAppLabel(): String = readScreenForCall().appLabel
+
     fun describeForModel(els: List<UiElement>): String {
         val sb = StringBuilder()
         els.take(150).forEachIndexed { i, e ->

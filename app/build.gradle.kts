@@ -15,25 +15,39 @@ android {
         applicationId = "com.draven.phonecontroller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.3.5"
+        versionCode = 9
+        versionName = "0.3.6"
+        // Phones are arm64; leaving out x86_64 keeps the LiteRT-LM runtime from doubling the download.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     buildTypes {
         release { isMinifyEnabled = false }
         debug { isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
+
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { buildConfig = true }
-    kotlinOptions { jvmTarget = "17" }
+    // Compress the LiteRT-LM native library inside the APK so the download stays smaller.
+    packaging { jniLibs { useLegacyPackaging = true } }
+    kotlinOptions {
+        jvmTarget = "17"
+        // LiteRT-LM 0.21 is built with Kotlin 2.4; its JVM bytecode is standard, only the metadata is newer.
+        freeCompilerArgs += listOf("-Xskip-metadata-version-check")
+    }
     if (snapshots) sourceSets["test"].java.srcDir("src/testSnapshots/java")
 }
 
 dependencies {
+    // Keep the app's Kotlin runtime at the compiler's version; LiteRT-LM asks for 2.4.
+    constraints {
+        implementation("org.jetbrains.kotlin:kotlin-stdlib:1.9.24") { version { strictly("1.9.24") } }
+    }
     implementation("com.squareup.okhttp3:okhttp:4.12.0")      // direct live link (WebSocket)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.0")   // on-device model runtime; the model itself is a separate download
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")
 }

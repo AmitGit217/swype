@@ -144,6 +144,13 @@ class MiniTalk(private val seed: Int = 0) {
         }
 
         val set = w.toSet()
+
+        // Questions the phone answers from what it can read itself: the screen, the open app, the battery.
+        // Checked before identity and small talk, so "Kenia screen" is never small talk.
+        if (ScreenAsk.isScreenQuestion(text)) return command(text, lang, "read_screen", "", "read_screen")
+        if (ScreenAsk.isOpenAppQuestion(text)) return command(text, lang, "open_app", "", "open_app")
+        if (ScreenAsk.isBatteryQuestion(text)) return command(text, lang, "battery", "", "battery")
+
         val hasMini = set.any { it in setOf("mini", "mini's", "minidraven") }
         val hasName = mentionsName(w, bot, mini)
         val question = text.contains('?') || set.any { it in setOf("are", "is", "who", "what", "so", "eres", "quién", "quien", "cuál", "cual", "cómo", "como") }
@@ -284,14 +291,14 @@ class MiniTalk(private val seed: Int = 0) {
             return Out(Kind.BIG, lang = lang)
         }
 
-        // Phone-ish requests the accessibility service isn't on for are still commands for the caller.
-        // Unclear or ordinary small talk stays here.
-        val r = if (w.size <= 3) {
-            pick(if (es) listOf("Ajá, te escucho.", "Entiendo. ¿Me cuentas más?", "Vale. ¿Qué más?") else listOf("Mm-hm, I'm listening.", "I hear you. Tell me more?", "Okay. What else?"))
-        } else {
-            pick(if (es) listOf("Te escucho. Cuéntame un poco más.", "Entiendo. ¿Qué te gustaría hacer?", "Ya veo. Sigue, te escucho.")
-                else listOf("I hear you. Tell me a bit more.", "Got it. What would you like to do?", "I see. Go on, I'm listening."))
-        }
+        // Nothing above matched. Don't pretend with filler ("I'm listening", "what would you like to do"):
+        // say plainly that the mini can't do this one, and name who can help with bigger things.
+        val asks = text.contains('?') || set.any { it in setOf("what", "whats", "what's", "who", "why", "how", "where", "when", "which",
+            "can", "could", "do", "does", "is", "are", "que", "quien", "como", "donde", "cuando", "cual", "puedes", "sabes") }
+        val r = if (asks) L("I can't answer that one on the phone. " + bot + " can help with bigger questions.",
+                "Esa no la puedo responder en el teléfono. " + bot + " puede ayudar con preguntas más grandes.")
+            else L("I didn't understand that one. You can ask me to read the screen, tell the time or the date, or open an app.",
+                "No entendí eso. Puedes pedirme que lea la pantalla, la hora o la fecha, o que abra una app.")
         return chat(text, "unclear", lang, r)
     }
 

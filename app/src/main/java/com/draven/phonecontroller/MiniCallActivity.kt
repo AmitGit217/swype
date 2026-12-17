@@ -48,6 +48,8 @@ class MiniCallActivity : Activity(), RecognitionListener {
         private const val PARTIAL_STABLE_MS = 300L
         /** Searches and phone commands can keep growing ("search Google" ... "penguins"), so wait a bit longer. */
         private const val PARTIAL_COMMAND_MS = 900L
+        /** Chat the rules answer exactly, never handed to the model. */
+        private val RULE_ONLY_CHAT = setOf("time", "date", "profile", "empty")
         private val EARLY_INTENTS = setOf("greeting", "how_are_you", "identity", "thanks", "there", "time", "date", "capabilities")
     }
 
@@ -86,6 +88,8 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
         buildUi()
         pendingFirst = intent?.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null }
+        refreshModelButton()
+        warmModel()
         tts = TextToSpeech(this) { st -> main.post { onTtsReady(st) } }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC)
@@ -137,6 +141,12 @@ class MiniCallActivity : Activity(), RecognitionListener {
         // Live captions: his words appear here while he is still speaking.
         liveLine = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 16f; setTextColor(getColor(R.color.muted)); visibility = View.GONE }
         root.addView(liveLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
+
+        modelButton = Button(this).apply {
+            setTextAppearance(R.style.Btn_Soft); background = getDrawable(R.drawable.btn_soft); textSize = 13f
+            setOnClickListener { onModelButton() }
+        }
+        root.addView(modelButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(6) })
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = getDrawable(R.drawable.bg_field); setPadding(dp(6), dp(4), dp(6), dp(4)) }
         typed = EditText(this).apply { hint = "Or type"; background = null; setPadding(dp(10), 0, dp(8), 0); setTextColor(getColor(R.color.ink)) }
@@ -275,6 +285,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (t.isBlank()) return false
         val o = MiniTalk().respond(t, mini(), bot(), phoneCanRun(t))
         if (o.kind == MiniTalk.Kind.COMMAND && o.action == "search") return o.arg.isNotBlank()
+        if (o.kind == MiniTalk.Kind.COMMAND && o.action in setOf("read_screen", "open_app", "battery")) return true
         return o.kind == MiniTalk.Kind.HANGUP || (o.kind == MiniTalk.Kind.CHAT && MiniCall.words(t).size <= 4 && o.intent in EARLY_INTENTS) ||
             phoneCanRun(t) || (o.kind == MiniTalk.Kind.COMMAND && PhoneCommands.command(t) != null)
     }
@@ -360,7 +371,11 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (out.kind == MiniTalk.Kind.COMMAND && out.action.isNotEmpty()) { runLocalAction(out); return }
         when (out.kind) {
             MiniTalk.Kind.HANGUP -> { busyTurn = true; speak(out.say, out.lang) { finish() }; return }
-            MiniTalk.Kind.CHAT -> { speak(out.say, out.lang) { listen() }; return }
+            MiniTalk.Kind.CHAT -> {
+                // With the on-device model loaded, it holds the conversation. Time and date stay exact from the phone clock.
+                if (out.intent !in RULE_ONLY_CHAT && LocalModel.isReady()) { askModel(text, out); return }
+                speak(out.say, out.lang) { listen() }; return
+            }
             MiniTalk.Kind.BIG -> {
                 val svc = ControllerService.instance
                 if (svc != null) svc.mini.askOnPhone(text, "call")
@@ -425,6 +440,9 @@ class MiniCallActivity : Activity(), RecognitionListener {
             speak(said, out.lang) { listen() }
             return
         }
+        if (out.action == "read_screen") { answerScreen(out.lang); return }
+        if (out.action == "open_app") { answerOpenApp(out.lang); return }
+        if (out.action == "battery") { answerBattery(out.lang); return }
         if (out.action == "open") {
             val svc = ControllerService.instance
             if (svc == null) { speak(MiniCall.reply("no_controller", "", bot(), false)) { listen() }; return }
@@ -433,6 +451,112 @@ class MiniCallActivity : Activity(), RecognitionListener {
             return
         }
         speak(if (es) "No pude hacer eso." else "I couldn't do that.") { listen() }
+    }
+
+    /**
+     * The rules didn't understand. If the on-device model is loaded, it answers on the phone.
+     * If the model decides this is a screen question, the real screen is read. Big work goes to the bot.
+     * If the model fails, the plain rule answer is spoken.
+     */
+    private fun askModel(text: String, out: MiniTalk.Out) {
+        val myTurn = turn
+        busyTurn = true
+        state("Thinking")
+        val history = talk.history().dropLast(1)
+        Thread({
+            val answer = LocalModel.answer(mini(), bot(), history, text, out.lang, null, null)
+            main.post {
+                if (ended || turn != myTurn) return@post
+                busyTurn = false
+                val tag = answer?.trim()?.trimEnd('.', '!')?.uppercase() ?: ""
+                when {
+                    answer == null -> speak(out.say, out.lang) { listen() }
+                    tag == "SCREEN" || tag.startsWith("SCREEN") && tag.length < 12 -> answerScreen(out.lang)
+                    tag == "BIG" -> {
+                        val svc = ControllerService.instance
+                        if (svc != null) svc.mini.askOnPhone(text, "call")
+                        val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
+                        speak(MiniCall.reply("for_bot", "", bot(), connected, out.lang), out.lang) { listen() }
+                    }
+                    else -> speak(answer, out.lang) { listen() }
+                }
+            }
+        }, "mini-model").start()
+    }
+
+    private lateinit var modelButton: Button
+
+    private fun refreshModelButton() {
+        if (!::modelButton.isInitialized) return
+        val downloaded = LocalModel.isDownloaded(this)
+        modelButton.text = when {
+            LocalModel.downloading -> "Smart model: " + LocalModel.status(this) + " · tap to cancel"
+            downloaded -> "Smart model: " + LocalModel.status(this)
+            else -> "Get the smart offline model · " + LocalModel.status(this)
+        }
+        modelButton.visibility = if (downloaded && LocalModel.isReady()) View.GONE else View.VISIBLE
+    }
+
+    private fun onModelButton() {
+        if (LocalModel.downloading) { LocalModel.cancelDownload(); return }
+        if (LocalModel.isDownloaded(this)) { warmModel(); return }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Download the smart model?")
+            .setMessage("One download of about 977 MB (" + LocalModel.NAME + ") from Hugging Face, free, no account. Wi-Fi is best. After that it runs on this phone, offline. Until then the mini uses its offline rules.")
+            .setPositiveButton("Download") { _, _ -> LocalModel.download(this) { main.post { refreshModelButton(); if (LocalModel.isDownloaded(this)) warmModel() } } }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    /** Loads the model in the background if it is on the phone. */
+    private fun warmModel() {
+        if (!LocalModel.isDownloaded(this) || LocalModel.isReady() || LocalModel.loading) return
+        Thread({ LocalModel.load(this); main.post { refreshModelButton() } }, "mini-model-load").start()
+    }
+
+    private fun accessibilityOff(es: Boolean) = if (es)
+        "No puedo ver la pantalla: Swype está apagado en Accesibilidad. Actívalo y pregúntame otra vez."
+    else "I can't see the screen: Swype is turned off in Accessibility. Turn it on and ask me again."
+
+    /** Reads the real screen through the accessibility service and says what is on it. */
+    private fun answerScreen(lang: String) {
+        val es = lang == "es"
+        val svc = ControllerService.instance
+        if (svc == null) { speak(accessibilityOff(es), lang) { listen() }; return }
+        val read = try { PhoneActions(svc).readScreenForCall() } catch (_: Exception) { null }
+        val summary = read?.let { ScreenAsk.summarize(it.lines) } ?: ""
+        val said = when {
+            read == null -> if (es) "Intenté leer la pantalla, pero no pude." else "I tried to read the screen, but I couldn't."
+            summary.isBlank() && read.onlyThisApp ->
+                if (es) "Sí. Ahora mismo veo la pantalla de esta llamada, y no tiene más texto." else "Yes. Right now I see this call screen, and there is no other text on it."
+            summary.isBlank() -> if (es) "Miré la pantalla, pero no hay texto que pueda leer." else "I looked at the screen, but there is no text I can read."
+            read.onlyThisApp ->
+                if (es) "Sí. Ahora mismo veo la pantalla de esta llamada. Dice: " + summary
+                else "Yes, I can see the screen. Right now it is this call screen. It says: " + summary
+            else -> (if (es) "Sí. En la pantalla, en " else "Yes, I can see the screen. In ") + read.appLabel +
+                (if (es) ", pone: " else ", it says: ") + summary
+        }
+        speak(said, lang) { listen() }
+    }
+
+    private fun answerOpenApp(lang: String) {
+        val es = lang == "es"
+        val svc = ControllerService.instance
+        if (svc == null) { speak(accessibilityOff(es), lang) { listen() }; return }
+        val label = try { PhoneActions(svc).foregroundAppLabel() } catch (_: Exception) { "" }
+        val said = if (label.isBlank()) (if (es) "No puedo saber qué app está abierta." else "I can't tell which app is open.")
+            else (if (es) "La app abierta es " else "The open app is ") + label + "."
+        speak(said, lang) { listen() }
+    }
+
+    private fun answerBattery(lang: String) {
+        val es = lang == "es"
+        val pct = try {
+            (getSystemService(BATTERY_SERVICE) as android.os.BatteryManager).getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        } catch (_: Exception) { -1 }
+        val said = if (pct in 0..100) (if (es) "La batería está al " else "The battery is at ") + pct + "%" + "."
+            else if (es) "No puedo leer la batería." else "I can't read the battery."
+        speak(said, lang) { listen() }
     }
 
     /** Opens the Google results in Chrome if installed, otherwise the default browser or Google app. */
