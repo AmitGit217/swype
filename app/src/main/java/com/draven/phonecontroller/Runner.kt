@@ -121,6 +121,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                 }
             }
         }
+        is Step.Search -> act.webSearch(s.query, s.chrome)
         is Step.Wait -> { pause(s.seconds * 1000L); null }
         is Step.ReadScreen -> { StepLog.add("📄 Screen:\n" + act.readScreen()); null }
         is Step.NeedsModel -> "Demo mode can't do \"" + s.original + "\". Use tap / type / scroll / back / home / open / read screen, or pick a model in ⚙"

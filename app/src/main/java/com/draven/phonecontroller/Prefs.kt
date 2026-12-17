@@ -119,6 +119,9 @@ object Prefs {
     fun setMiniJobs(c: Context, v: String) = p(c).edit().putString("miniJobs", v).apply()
     fun miniSkills(c: Context) = p(c).getString("miniSkills", "[]")!!
     fun setMiniSkills(c: Context, v: String) = p(c).edit().putString("miniSkills", v).apply()
+    /** Requests the mini handed to the bot and has not learned yet (learning loop). */
+    fun miniLearn(c: Context) = p(c).getString("miniLearn", "[]")!!
+    fun setMiniLearn(c: Context, v: String) = p(c).edit().putString("miniLearn", v).apply()
 
     /** On the wake name, also tap the chat app's "start voice chat" button. On by default; the bot or the user can turn it off. */
     fun wakeCall(c: Context) = p(c).getBoolean("wakeCall", true)

@@ -13,12 +13,24 @@ package com.draven.phonecontroller
  */
 class MiniTalk(private val seed: Int = 0) {
     enum class Kind { CHAT, COMMAND, BIG, HANGUP }
-    data class Out(val kind: Kind, val say: String = "", val lang: String = "en", val hangup: Boolean = false, val intent: String = "")
+    data class Out(val kind: Kind, val say: String = "", val lang: String = "en", val hangup: Boolean = false, val intent: String = "",
+                /** Local phone action decided here: "search" (arg = query, "" opens Google) or "open" (arg = app). */
+                val action: String = "", val arg: String = "")
 
     private data class Turn(val user: String, val kind: Kind, val intent: String, val reply: String)
     private val turns = ArrayDeque<Turn>()
     private var lastLang = "en"
     private var counter = seed
+    /** Last phone command in this call, for short follow-ups ("and WhatsApp", "search again"). */
+    private var lastCmdKind = ""
+    private var lastCmdTarget = ""
+
+    private fun command(user: String, lang: String, action: String, arg: String, kindName: String = action.ifEmpty { "command" }): Out {
+        lastLang = lang
+        if (action.isNotEmpty()) { lastCmdKind = action; lastCmdTarget = arg }
+        remember(user, Kind.COMMAND, kindName, "")
+        return Out(Kind.COMMAND, lang = lang, intent = kindName, action = action, arg = arg)
+    }
 
     fun history(): List<String> = turns.map { it.user + " -> " + it.reply }
 
@@ -163,7 +175,25 @@ class MiniTalk(private val seed: Int = 0) {
             return chat(text, "identity", lang, r)
         }
 
-        if (phoneCanRun) { remember(text, Kind.COMMAND, "command", ""); return Out(Kind.COMMAND, lang = lang) }
+        // Web searches are phone actions, also mixed English/Spanish and with speech mistakes.
+        // Follow-ups first, so "search again for cats" is not a search for "again for cats".
+        PhoneCommands.followUp(text, lastCmdKind, lastCmdTarget)?.let { return command(text, lang, it.kind, it.text, "follow_" + it.kind) }
+
+        PhoneCommands.search(text)?.let { return command(text, lang, "search", it.query) }
+
+        if (phoneCanRun) {
+            val open = Planner.plan(PhoneCommands.stripPolite(text)).singleOrNull() as? Step.Open
+            if (open != null) { lastCmdKind = "open"; lastCmdTarget = open.app }
+            remember(text, Kind.COMMAND, "command", ""); return Out(Kind.COMMAND, lang = lang)
+        }
+
+        // Polite or mixed English/Spanish commands the plain check missed ("can you open Chrome", "puedes go back").
+        PhoneCommands.command(text)?.takeIf { st -> st.none { it is Step.Type } || !isBig(t, set) }?.let { st ->
+            val open = st.singleOrNull() as? Step.Open
+            if (open != null) { lastCmdKind = "open"; lastCmdTarget = open.app }
+            remember(text, Kind.COMMAND, "command", "")
+            return Out(Kind.COMMAND, lang = lang, intent = "polite_command")
+        }
 
         // Follow-ups that depend on the last turns.
         val prev = turns.lastOrNull()

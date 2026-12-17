@@ -252,6 +252,21 @@ class PhoneActions(private val svc: ControllerService) {
         return gesture(GestureDescription.StrokeDescription(p, 0, 700))
     }
 
+    /**
+     * Opens a Google search in the browser (Chrome when asked and installed), else the Google app / any browser.
+     * No model is used.
+     */
+    fun webSearch(query: String, chrome: Boolean): String? {
+        val url = if (query.isBlank()) "https://www.google.com" else "https://www.google.com/search?q=" + java.net.URLEncoder.encode(query, "UTF-8")
+        val view = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val tries = ArrayList<Intent>()
+        if (chrome) tries.add(Intent(view).setPackage("com.android.chrome"))
+        tries.add(view)
+        if (query.isNotBlank()) tries.add(Intent(Intent.ACTION_WEB_SEARCH).putExtra(android.app.SearchManager.QUERY, query).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        for (i in tries) try { svc.startActivity(i); return null } catch (_: Exception) { }
+        return "Couldn't open the browser"
+    }
+
     /** Presses the keyboard's action key (Send / Search / Go) in the focused field. Android 11+. */
     fun enter(): Boolean {
         if (android.os.Build.VERSION.SDK_INT < 30) return false

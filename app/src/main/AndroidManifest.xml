@@ -27,6 +27,15 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- Web searches from the mini call ("search en Google ...") open the browser -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.WEB_SEARCH" />
+        </intent>
         <!-- The Grok Bot app, where Draven's chat lives -->
         <package android:name="ai.x.grok.bot" />
     </queries>

@@ -34,6 +34,7 @@ class ControllerService : AccessibilityService() {
         private set
     val mini: MiniAgent by lazy { MiniAgent(this) }
     @Volatile var lastTask = ""
+    @Volatile var lastSource = ""
         private set
     @Volatile var lastResult = ""
         private set
@@ -97,6 +98,7 @@ class ControllerService : AccessibilityService() {
         val r = Runner(this, task.trim(), source)
         runner = r
         lastTask = task.trim()
+        lastSource = source
         lastResult = ""
         taskCount++
         r.start()
@@ -111,6 +113,7 @@ class ControllerService : AccessibilityService() {
         live.urgent("task", JSONObject().put("task", lastTask).put("task_number", taskCount).put("result", r.result))
         if (runner === r) runner = null
         main.post { mini.onTaskDone(r.result) }
+        if (lastSource.endsWith(" · remote")) { val t = lastTask; val res = r.result; main.post { mini.onBotTaskDone(t, res) } }
         overlay.status(r.result)
         main.postDelayed({ if (runner == null) overlay.hide() }, 3500)
     }

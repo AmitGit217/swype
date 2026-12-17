@@ -29,6 +29,25 @@ class MiniAgent(private val svc: ControllerService) {
     private fun jobs(): List<Job> = MiniQueue.parse(Prefs.miniJobs(svc))
     private fun save(j: List<Job>) { Prefs.setMiniJobs(svc, MiniQueue.toJson(j)); main.post { onChange?.invoke() } }
     fun skills(): List<Skill> = MiniQueue.parseSkills(Prefs.miniSkills(svc))
+    private fun pendingLearn() = MiniLearn.parse(Prefs.miniLearn(svc))
+    private fun rememberForLearning(task: String) { Prefs.setMiniLearn(svc, MiniLearn.toJson(MiniLearn.remember(pendingLearn(), task))) }
+    private fun saveSkill(s: Skill) {
+        val list = skills().filter { it.name.lowercase() != s.name.lowercase() } + s
+        Prefs.setMiniSkills(svc, MiniQueue.skillsJson(list.takeLast(100)))
+    }
+
+    /** The connected bot finished a remote run_task. Learn it for the latest handed-off request when it worked offline-runnably. */
+    fun onBotTaskDone(steps: String, result: String) {
+        synchronized(lock) {
+            val (skill, rest) = MiniLearn.onBotRan(pendingLearn(), steps, result.startsWith("✓"))
+            if (skill != null) {
+                saveSkill(skill)
+                Prefs.setMiniLearn(svc, MiniLearn.toJson(rest))
+                StepLog.add("🧠 " + name() + " learned \"" + skill.name + "\" from " + Prefs.botLabel(svc))
+            }
+        }
+    }
+
     private fun newId() = "j" + java.lang.Long.toString(System.currentTimeMillis(), 36) + (100..999).random()
 
     // ---------- tools the full bot calls ----------
@@ -49,14 +68,17 @@ class MiniAgent(private val svc: ControllerService) {
     fun teach(args: JSONObject): JSONObject {
         val s = Skill.fromJson(args) ?: throw IllegalArgumentException("name and steps are required")
         Skill.check(s.steps)?.let { throw IllegalArgumentException(it) }
+        var learned = s
         synchronized(lock) {
-            val list = skills().filter { it.name.lowercase() != s.name.lowercase() } + s
-            if (list.size > 100) throw IllegalArgumentException("too many skills (100)")
-            Prefs.setMiniSkills(svc, MiniQueue.skillsJson(list))
+            if (skills().size >= 100 && skills().none { it.name.lowercase() != s.name.lowercase() }) throw IllegalArgumentException("too many skills (100)")
+            val (withPhrase, rest) = MiniLearn.onTaught(pendingLearn(), s)
+            learned = withPhrase
+            saveSkill(learned)
+            Prefs.setMiniLearn(svc, MiniLearn.toJson(rest))
         }
-        StepLog.add("🧠 " + name() + " learned \"" + s.name + "\"")
+        StepLog.add("🧠 " + name() + " learned \"" + s.name + "\"" + (if (learned.phrases.size > s.phrases.size) " (also for your words)" else ""))
         main.post { onChange?.invoke() }
-        return s.toJson().put("skills", skills().size)
+        return learned.toJson().put("skills", skills().size)
     }
 
     fun forget(args: JSONObject): JSONObject {
@@ -109,6 +131,7 @@ class MiniAgent(private val svc: ControllerService) {
             return if (svc.runTask(plan.script, source)) "running" else "busy"
         }
         if (Prefs.model(svc).provider != Provider.DEMO) return if (svc.runTask(task, source)) "running" else "busy"
+        rememberForLearning(task)
         val job = Job(newId(), task, source, Job.FOR_BOT, "", System.currentTimeMillis(), 0, 0)
         synchronized(lock) { save(MiniQueue.add(jobs(), job)) }
         val online = ControllerService.remoteState == "connected"
@@ -127,6 +150,7 @@ class MiniAgent(private val svc: ControllerService) {
             if (plan.via.startsWith("skill:")) StepLog.add("🧠 " + name() + " · skill \"" + plan.via.removePrefix("skill:") + "\"")
             return if (svc.runTask(plan.script, source)) "running" else "busy"
         }
+        rememberForLearning(task)
         val job = Job(newId(), task, source, Job.FOR_BOT, "", System.currentTimeMillis(), 0, 0)
         synchronized(lock) { save(MiniQueue.add(jobs(), job)) }
         val online = ControllerService.remoteState == "connected"

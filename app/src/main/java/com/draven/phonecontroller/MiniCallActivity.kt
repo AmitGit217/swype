@@ -45,7 +45,9 @@ class MiniCallActivity : Activity(), RecognitionListener {
             private set
         private const val MIC = 11
         /** A partial result that the mini understands and that doesn't change for this long is acted on. */
-        private const val PARTIAL_STABLE_MS = 450L
+        private const val PARTIAL_STABLE_MS = 300L
+        /** Searches and phone commands can keep growing ("search Google" ... "penguins"), so wait a bit longer. */
+        private const val PARTIAL_COMMAND_MS = 900L
         private val EARLY_INTENTS = setOf("greeting", "how_are_you", "identity", "thanks", "there", "time", "date", "capabilities")
     }
 
@@ -55,6 +57,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private lateinit var transcript: TextView
     private lateinit var scroll: ScrollView
     private lateinit var typed: EditText
+    private lateinit var liveLine: TextView
 
     private var recognizer: SpeechRecognizer? = null
     private var onDevice = false
@@ -131,6 +134,10 @@ class MiniCallActivity : Activity(), RecognitionListener {
         scroll = ScrollView(this).apply { addView(transcript) }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(18) })
 
+        // Live captions: his words appear here while he is still speaking.
+        liveLine = TextView(this).apply { setTextAppearance(R.style.T_Row); textSize = 16f; setTextColor(getColor(R.color.muted)); visibility = View.GONE }
+        root.addView(liveLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
+
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = getDrawable(R.drawable.bg_field); setPadding(dp(6), dp(4), dp(6), dp(4)) }
         typed = EditText(this).apply { hint = "Or type"; background = null; setPadding(dp(10), 0, dp(8), 0); setTextColor(getColor(R.color.ink)) }
         row.addView(typed, LinearLayout.LayoutParams(0, dp(46), 1f))
@@ -150,6 +157,11 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private fun addLine(who: String, text: String) {
         transcript.append((if (transcript.text.isEmpty()) "" else "\n\n") + who + ": " + text)
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun showLive(text: String) {
+        if (text.isBlank()) { liveLine.text = ""; liveLine.visibility = View.GONE }
+        else { liveLine.text = "You: " + text + " …"; liveLine.visibility = View.VISIBLE }
     }
 
     private fun state(s: String) { stateLine.text = s + if (speechNote.isBlank()) "" else " · " + speechNote }
@@ -199,6 +211,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private fun speak(text: String, lang: String = "", then: (() -> Unit)? = null) {
         if (ended) return
         stopListening()
+        showLive("")
         addLine(mini(), text)
         if (lang.isNotBlank()) useVoice(lang)
         afterSpeak = then
@@ -236,6 +249,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { state("Needs the microphone"); return }
         lastPartial = ""
         main.removeCallbacks(partialCommit)
+        showLive("")
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -260,7 +274,9 @@ class MiniCallActivity : Activity(), RecognitionListener {
         val t = clean(text)
         if (t.isBlank()) return false
         val o = MiniTalk().respond(t, mini(), bot(), phoneCanRun(t))
-        return o.kind == MiniTalk.Kind.HANGUP || (o.kind == MiniTalk.Kind.CHAT && MiniCall.words(t).size <= 4 && o.intent in EARLY_INTENTS) || phoneCanRun(t)
+        if (o.kind == MiniTalk.Kind.COMMAND && o.action == "search") return o.arg.isNotBlank()
+        return o.kind == MiniTalk.Kind.HANGUP || (o.kind == MiniTalk.Kind.CHAT && MiniCall.words(t).size <= 4 && o.intent in EARLY_INTENTS) ||
+            phoneCanRun(t) || (o.kind == MiniTalk.Kind.COMMAND && PhoneCommands.command(t) != null)
     }
 
     /** Drop the wake name if the user repeats it inside the conversation. */
@@ -281,15 +297,20 @@ class MiniCallActivity : Activity(), RecognitionListener {
     override fun onPartialResults(partialResults: Bundle?) {
         val p = best(partialResults) ?: return
         if (busyTurn || ended) return
+        showLive(p)
         if (p == lastPartial) return
         lastPartial = p
         main.removeCallbacks(partialCommit)
-        if (localOnly(p)) main.postDelayed(partialCommit, PARTIAL_STABLE_MS)
+        if (localOnly(p)) {
+            val cmd = MiniTalk().respond(clean(p), mini(), bot(), phoneCanRun(clean(p))).kind == MiniTalk.Kind.COMMAND
+            main.postDelayed(partialCommit, if (cmd) PARTIAL_COMMAND_MS else PARTIAL_STABLE_MS)
+        }
     }
 
     override fun onResults(results: Bundle?) {
         listening = false
         main.removeCallbacks(partialCommit)
+        showLive("")
         if (ended || busyTurn) return
         val t = best(results)
         if (t == null) { listen(); return }
@@ -300,6 +321,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
     override fun onError(error: Int) {
         listening = false
         main.removeCallbacks(partialCommit)
+        showLive("")
         if (ended || busyTurn) return
         if (onDevice && !fellBack && error in setOf(SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, 12, 13)) {
             fellBack = true; onDevice = false
@@ -308,7 +330,8 @@ class MiniCallActivity : Activity(), RecognitionListener {
             speechNote = if (recognizer == null) "no speech recognizer, type instead" else "phone speech service"
         }
         if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { state("Needs the microphone"); return }
-        main.postDelayed({ listen() }, if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 600 else 200)
+        // Keep listening through the call: silence and no-match just start the next listen right away.
+        main.postDelayed({ listen() }, if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 400 else 0)
     }
 
     override fun onReadyForSpeech(params: Bundle?) {}
@@ -334,6 +357,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (text.isBlank()) { speak("Yes? I'm listening.") { listen() }; return }
         val canRun = phoneCanRun(text) || (ControllerService.instance == null && looksLikeCommand(text))
         val out = talk.respond(text, mini(), bot(), canRun, Prefs.miniProfile(this))
+        if (out.kind == MiniTalk.Kind.COMMAND && out.action.isNotEmpty()) { runLocalAction(out); return }
         when (out.kind) {
             MiniTalk.Kind.HANGUP -> { busyTurn = true; speak(out.say, out.lang) { finish() }; return }
             MiniTalk.Kind.CHAT -> { speak(out.say, out.lang) { listen() }; return }
@@ -358,7 +382,9 @@ class MiniCallActivity : Activity(), RecognitionListener {
         val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
         val before = svc.taskCount
         // On the phone only: taught skills and exact commands. Never a cloud model. Otherwise kept for the bot.
-        val outcome = svc.mini.askOnPhone(text, "call")
+        // Polite commands run as their plain form ("can you open Chrome" -> "open Chrome").
+        val task = if (out.intent == "polite_command") PhoneCommands.stripPolite(text) else text
+        val outcome = svc.mini.askOnPhone(task, "call")
         when (outcome) {
             "running" -> {
                 val readOnly = Planner.plan(text).let { s -> s.isNotEmpty() && s.all { it is Step.ReadScreen } }
@@ -383,6 +409,52 @@ class MiniCallActivity : Activity(), RecognitionListener {
                 speak(MiniCall.reply(outcome, "", bot(), connected)) { listen() }
             }
         }
+    }
+
+    /** Search or follow-up decided by the mini: done on the phone, never sent to the bot. */
+    private fun runLocalAction(out: MiniTalk.Out) {
+        val es = out.lang == "es"
+        if (out.action == "search") {
+            val err = webSearch(out.arg, PhoneCommands.search(out.arg) == null && false)
+            val said = when {
+                err != null -> if (es) "No pude abrir el navegador." else "I couldn't open the browser."
+                out.arg.isBlank() -> if (es) "Abro Google." else "Opening Google."
+                es -> "Buscando " + out.arg + " en Google."
+                else -> "Searching Google for " + out.arg + "."
+            }
+            speak(said, out.lang) { listen() }
+            return
+        }
+        if (out.action == "open") {
+            val svc = ControllerService.instance
+            if (svc == null) { speak(MiniCall.reply("no_controller", "", bot(), false)) { listen() }; return }
+            val outcome = svc.mini.askOnPhone("open " + out.arg, "call")
+            speak(if (outcome == "running") (if (es) "Abriendo " else "Opening ") + out.arg + "." else MiniCall.reply(outcome, "", bot(), false, out.lang), out.lang) { listen() }
+            return
+        }
+        speak(if (es) "No pude hacer eso." else "I couldn't do that.") { listen() }
+    }
+
+    /** Opens the Google results in Chrome if installed, otherwise the default browser or Google app. */
+    private fun webSearch(query: String, chrome: Boolean): String? {
+        val url = if (query.isBlank()) "https://www.google.com" else "https://www.google.com/search?q=" + java.net.URLEncoder.encode(query, "UTF-8")
+        val view = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+        val tries = listOf(Intent(view).setPackage("com.android.chrome"), view,
+            Intent(Intent.ACTION_WEB_SEARCH).putExtra(android.app.SearchManager.QUERY, query.ifBlank { "google" }))
+        for (i in tries) try { startActivity(i); return null } catch (_: Exception) { }
+        return "no browser"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Back from the browser after a search: keep listening.
+        if (ttsReady && !ended && !busyTurn && !listening && afterSpeak == null) main.postDelayed({ listen() }, 150)
+    }
+
+    override fun onPause() {
+        stopListening()
+        showLive("")
+        super.onPause()
     }
 
     override fun onDestroy() {

@@ -23,6 +23,10 @@ sealed class Step {
         override fun describe() = "Wait " + seconds + "s"
     }
     object ReadScreen : Step() { override fun describe() = "Read the screen" }
+    /** Web search in the browser / Google app. Empty query opens Google. */
+    data class Search(val query: String, val chrome: Boolean = false) : Step() {
+        override fun describe() = if (query.isBlank()) "Open Google" else "Search Google for \"" + query + "\""
+    }
     data class NeedsModel(val original: String) : Step() {
         override fun describe() = "Needs an AI model: \"" + original + "\""
     }
@@ -89,12 +93,13 @@ object Planner {
     private val scrollRe = Regex("^(?:scroll|desliza|baja|sube)(?:\\s+(down|up|abajo|arriba))?$", RegexOption.IGNORE_CASE)
     private val backRe = Regex("^(?:(?:go\\s+)?back|press back|atr[aá]s|volver|vuelve)$", RegexOption.IGNORE_CASE)
     private val homeRe = Regex("^(?:(?:go\\s+)?home|(?:go\\s+to\\s+)?home screen|press home|inicio|pantalla de inicio)$", RegexOption.IGNORE_CASE)
-    private val openRe = Regex("^(?:open|launch|start|abre|abrir)\\s+(?:the\\s+)?(.+?)(?:\\s+app)?$", RegexOption.IGNORE_CASE)
+    private val openRe = Regex("^(?:open|launch|start|abre|abrir)\\s+(?:the\\s+|el\\s+|la\\s+)?(.+?)(?:\\s+app)?$", RegexOption.IGNORE_CASE)
     private val waitRe = Regex("^(?:wait|espera)\\s+(\\d{1,2})\\s*(?:s|sec|secs|seconds?|segundos?)?$", RegexOption.IGNORE_CASE)
     private val readRe = Regex("^(?:read|show|lee|muestra)(?:\\s+the)?\\s+(?:screen|pantalla|la pantalla)$|^what'?s on (?:the )?screen\\??$", RegexOption.IGNORE_CASE)
 
     fun parseOne(raw: String): Step {
-        val s = raw.trim()
+        val s = PhoneCommands.stripPolite(raw.trim())
+        PhoneCommands.search(s)?.let { return Step.Search(it.query, it.chrome) }
         typeIntoRe.find(s)?.let { return Step.Type(unquote(it.groupValues[1]), unquote(it.groupValues[2])) }
         typeRe.find(s)?.let { return Step.Type(unquote(it.groupValues[1]), null) }
         if (backRe.matches(s)) return Step.Back
