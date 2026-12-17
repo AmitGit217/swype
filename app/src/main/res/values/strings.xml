@@ -3,11 +3,6 @@
     <string name="app_name">Swype</string>
     <string name="service_label">Swype Controller</string>
     <string name="service_description">Lets Swype read what is on the screen and tap, type, scroll, go back and go home for the tasks you start. It only acts while a task is running, and it asks you before sending, deleting, paying, submitting a purchase or typing into a password field.</string>
-    <string name="setup_text">1. Tap the button below.
-2. Find Swype Controller (Samsung: under Installed apps).
-3. Turn it On and tap Allow.
-
-Switch greyed out (Android 13+)? Settings → Apps → Swype → ⋮ → Allow restricted settings, then try again.</string>
     <string name="examples">open WhatsApp, tap Search, type "Mom"
 home, open Chrome, tap Search, type "flamenco sevilla"
 scroll down, scroll down, go back

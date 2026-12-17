@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Model calls with the user's own key, and the optional 127.0.0.1 endpoint -->
+    <!-- Model calls with the user's own key, the optional 127.0.0.1 endpoint, and the remote relay -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- One-tap "keep Swype awake" so remote control works with the screen off -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Needed to find launchable apps by name ("open WhatsApp") on Android 11+ -->
     <queries>

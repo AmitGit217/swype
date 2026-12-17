@@ -54,7 +54,7 @@
             android:textSize="13sp" />
     </LinearLayout>
 
-    <!-- One-time setup, only shown while the service is off -->
+    <!-- Setup checklist: one next step at a time, then the remote-control card -->
     <LinearLayout
         android:id="@+id/setupBox"
         android:layout_width="match_parent"
@@ -64,31 +64,55 @@
         android:background="@drawable/bg_card"
         android:padding="16dp">
         <TextView
+            android:id="@+id/setupTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="🔓  Turn on once"
             android:textColor="#7A1F1F"
-            android:textSize="18sp"
+            android:textSize="13sp"
             android:textStyle="bold" />
         <TextView
+            android:id="@+id/setupStep"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="#2A211C"
+            android:textSize="19sp"
+            android:textStyle="bold" />
+        <TextView
+            android:id="@+id/setupDetail"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="@string/setup_text"
             android:textColor="#3A302B"
             android:textSize="14sp"
             android:lineSpacingExtra="3dp" />
         <Button
-            android:id="@+id/openSettings"
+            android:id="@+id/setupGo"
             android:layout_width="match_parent"
             android:layout_height="56dp"
             android:layout_marginTop="10dp"
             android:background="@drawable/btn_run"
-            android:text="⚙  Open accessibility settings"
             android:textAllCaps="false"
             android:textColor="#FFFFFF"
             android:textSize="16sp"
             android:stateListAnimator="@null" />
+        <TextView
+            android:id="@+id/setupAlt"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:padding="6dp"
+            android:gravity="center"
+            android:textColor="#7A1F1F"
+            android:textSize="14sp" />
+        <TextView
+            android:id="@+id/setupList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:textColor="#6B5D54"
+            android:textSize="14sp"
+            android:lineSpacingExtra="4dp" />
     </LinearLayout>
 
     <!-- Task -->
@@ -308,6 +332,32 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
+            android:text="🌐  Remote control (Draven)"
+            android:textColor="#7A1F1F"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+        <Switch
+            android:id="@+id/remoteSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="🌐  Let Draven control this phone"
+            android:textSize="15sp" />
+        <EditText
+            android:id="@+id/relayUrl"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_input"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:hint="Relay (default https://ntfy.sh)"
+            android:inputType="textUri"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
             android:text="🔗  Other agents"
             android:textColor="#7A1F1F"
             android:textSize="17sp"
@@ -347,7 +397,7 @@
                 android:layout_weight="1"
                 android:layout_marginEnd="8dp"
                 android:background="@drawable/btn_soft"
-                android:text="📋  Copy token"
+                android:text="📋  Copy pair code"
                 android:textAllCaps="false"
                 android:stateListAnimator="@null" />
             <Button
@@ -356,7 +406,7 @@
                 android:layout_height="48dp"
                 android:layout_weight="1"
                 android:background="@drawable/btn_soft"
-                android:text="🔄  New token"
+                android:text="🔄  New pair code"
                 android:textAllCaps="false"
                 android:stateListAnimator="@null" />
         </LinearLayout>

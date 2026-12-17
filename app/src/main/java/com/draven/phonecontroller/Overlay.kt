@@ -26,6 +26,9 @@ class Overlay(private val svc: AccessibilityService) {
     private var askText: TextView? = null
     @Volatile private var pending: ((Boolean) -> Unit)? = null
     var onStop: (() -> Unit)? = null
+    /** True while a Confirm / Cancel question is on screen (reported to remote agents as waiting_for_user_confirm). */
+    @Volatile var asking = false
+        private set
 
     private fun dp(v: Int) = (v * svc.resources.displayMetrics.density).toInt()
 
@@ -76,6 +79,7 @@ class Overlay(private val svc: AccessibilityService) {
     private fun answer(ok: Boolean) {
         val p = pending
         pending = null
+        asking = false
         askBox?.visibility = View.GONE
         p?.invoke(ok)
     }
@@ -84,6 +88,7 @@ class Overlay(private val svc: AccessibilityService) {
     fun ask(question: String, timeoutSec: Long = 120): Boolean {
         val latch = CountDownLatch(1)
         var result = false
+        asking = true
         main.post {
             ensure()
             askText?.text = "⚠ " + question

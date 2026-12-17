@@ -40,6 +40,23 @@ object Prefs {
     fun localServer(c: Context) = p(c).getBoolean("localServer", false)
     fun setLocalServer(c: Context, v: Boolean) = p(c).edit().putBoolean("localServer", v).apply()
 
+    /** Remote control across the internet through a free relay. Off until the user turns it on. */
+    const val DEFAULT_RELAY = "https://ntfy.sh"
+    fun remote(c: Context) = p(c).getBoolean("remote", false)
+    fun setRemote(c: Context, v: Boolean) = p(c).edit().putBoolean("remote", v).apply()
+    fun relay(c: Context) = p(c).getString("relay", "")!!.trim().ifBlank { DEFAULT_RELAY }
+    fun setRelay(c: Context, v: String) = p(c).edit().putString("relay", v.trim()).apply()
+
+    /** True once a real command from Draven arrived with this pair code: the pairing step ticks itself. */
+    fun remoteUsed(c: Context) = p(c).getBoolean("remoteUsed", false)
+    fun setRemoteUsed(c: Context, v: Boolean) = p(c).edit().putBoolean("remoteUsed", v).apply()
+    fun skipBattery(c: Context) = p(c).getBoolean("skipBattery", false)
+    fun setSkipBattery(c: Context, v: Boolean) = p(c).edit().putBoolean("skipBattery", v).apply()
+
+    /** Set when the user taps a setup button, so the app can come back to the checklist by itself. */
+    fun setupPending(c: Context) = p(c).getBoolean("setupPending", false)
+    fun setSetupPending(c: Context, v: Boolean) = p(c).edit().putBoolean("setupPending", v).apply()
+
     /** Shared secret other agents must send. Generated on this phone, never leaves it unless the user copies it. */
     fun token(c: Context): String {
         val t = p(c).getString("token", null)
@@ -47,10 +64,10 @@ object Prefs {
     }
 
     fun newToken(c: Context): String {
-        val b = ByteArray(12)
+        val b = ByteArray(16)
         SecureRandom().nextBytes(b)
         val t = b.joinToString("") { "%02x".format(it) }
-        p(c).edit().putString("token", t).apply()
+        p(c).edit().putString("token", t).putBoolean("remoteUsed", false).apply()
         return t
     }
 }

@@ -3,3 +3,7 @@ build/
 local.properties
 *.iml
 .idea/
+*.apk
+build-log*.txt
+claude-run.log
+__pycache__/
