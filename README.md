@@ -10,6 +10,8 @@ Swype lets the AI you already talk to see and use your Android phone, the way Fr
 
 **Connecting an agent? Send it [CONNECT.md](CONNECT.md).** It explains the setup, so you don't have to.
 
+Version `0.3.8`: **continuous, not step by step.** While a task or call is on, Swype watches the screen from accessibility events (re-reading only the windows that changed, plus a short refresh), acts on the newest screen, and checks each action against a screen read after it. Speak again to stop it or change course mid-task; old steps are dropped. A phone task can start on partial speech. The call keeps listening while Swype works in other apps. On screen: a small draggable pill (icon + a word, ■ to stop), a box on the element it is about to use, a ripple where a tap was really sent, and ✓ only once the screen shows it worked. With headphones you can talk over its voice. All on the phone; no cloud voice.
+
 Version `0.3.2`:
 
 - **A small version of your bot lives on the phone.** It's named after whichever bot the phone is connected to ("Mini Draven" on a phone paired with Draven), and the name changes when the bot changes. Your bot can hand it work (now, later, or repeating) and teach it skills. It keeps doing those phone tasks offline. Anything it can't do alone, it keeps for the full bot.

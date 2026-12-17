@@ -79,6 +79,11 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private val talk = MiniTalk()
     private var voiceLang = ""
     private var offlineVoice = false
+    // 0.3.8 continuous call: the task this call started, the speech that started it early, and what is being spoken.
+    @Volatile private var callTask = -1
+    private var partialTask: String? = null
+    private var speakingText = ""
+    private var resumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,6 +94,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         buildUi()
         pendingFirst = intent?.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null }
         warmModel()
+        CallMicService.start(this)
         tts = TextToSpeech(this) { st -> main.post { onTtsReady(st) } }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC)
@@ -213,19 +219,45 @@ class MiniCallActivity : Activity(), RecognitionListener {
 
     private fun speak(text: String, lang: String = "", then: (() -> Unit)? = null) {
         if (ended) return
-        stopListening()
+        val barge = headphones()
+        if (!barge) stopListening()
         showLive("")
         addLine(mini(), text)
+        speakingText = text
         if (lang.isNotBlank()) useVoice(lang)
         afterSpeak = then
         if (!ttsReady) { main.postDelayed({ spoken(null) }, 300); return }
         val id = "u" + (++utteranceSeq)
         state("Speaking")
-        if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) spoken(id)
+        if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) { spoken(id); return }
+        // With headphones the microphone stays open while it speaks, so you can talk over it (barge-in).
+        if (barge && !listening) main.postDelayed({ if (speakingText.isNotEmpty()) listen() }, 250)
+    }
+
+    /** Headphones or a headset: the phone's own voice doesn't reach the microphone, so barge-in is safe. */
+    private fun headphones(): Boolean = try {
+        val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+        val kinds = setOf(3, 4, 7, 8, 22, 26, 27) // wired headset/headphones, BT SCO/A2DP, USB headset, BLE headset/speaker
+        am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any { it.type in kinds }
+    } catch (_: Exception) { false }
+
+    /** You started talking: cut the voice and keep listening. */
+    private fun bargeIn() {
+        speakingText = ""
+        afterSpeak = null
+        try { tts?.stop() } catch (_: Exception) { }
+        state("Listening")
+    }
+
+    /** True while a task this call started is still running. */
+    private fun callTaskRunning(): Boolean {
+        val svc = ControllerService.instance ?: return false
+        return svc.isBusy() && callTask == svc.taskCount
     }
 
     private fun spoken(id: String?) {
         if (ended) return
+        speakingText = ""
         val f = afterSpeak
         afterSpeak = null
         if (f != null) f() else if (!busyTurn) listen()
@@ -247,7 +279,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
     }
 
     private fun listen() {
-        if (ended || busyTurn) return
+        if (ended || busyTurn || listening) return
         val r = recognizer ?: run { state("Type your request"); return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { state("Needs the microphone"); return }
         lastPartial = ""
@@ -292,6 +324,16 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private fun commitPartial() {
         val p = lastPartial
         if (ended || busyTurn || !listening || p.isBlank() || !localOnly(p)) return
+        // A phone task can start on partial speech: it begins acting while you are still talking, the
+        // microphone stays open, and the rest of the sentence corrects or extends it (see onResults).
+        val cp = clean(p)
+        val svc = ControllerService.instance
+        if (svc != null && !svc.isBusy() && phoneCanRun(cp) && MiniTalk().respond(cp, mini(), bot(), true).let { it.kind == MiniTalk.Kind.COMMAND && it.action.isEmpty() }) {
+            partialTask = cp
+            addLine("You", p + " …")
+            startCallTask(cp)
+            return
+        }
         turn++
         stopListening()
         addLine("You", p)
@@ -301,7 +343,15 @@ class MiniCallActivity : Activity(), RecognitionListener {
     override fun onPartialResults(partialResults: Bundle?) {
         val p = best(partialResults) ?: return
         if (busyTurn || ended) return
+        if (speakingText.isNotEmpty()) { if (LiveLoop.isBargeIn(p, speakingText)) bargeIn() else return }
         showLive(p)
+        if (!resumed) ControllerService.instance?.overlay?.act("👂", MiniCall.words(p).takeLast(3).joinToString(" "))
+        // A task is running: "stop" acts at once on the partial; anything else waits for the end of the sentence.
+        if (callTaskRunning()) {
+            if (partialTask == null && LiveLoop.isStop(clean(p))) { lastPartial = p; interruptNow() }
+            return
+        }
+        if (partialTask != null) return
         if (p == lastPartial) return
         lastPartial = p
         main.removeCallbacks(partialCommit)
@@ -318,6 +368,18 @@ class MiniCallActivity : Activity(), RecognitionListener {
         if (ended || busyTurn) return
         val t = best(results)
         if (t == null) { listen(); return }
+        if (speakingText.isNotEmpty() && !LiveLoop.isBargeIn(t, speakingText)) { listen(); return } // its own voice
+        val early = partialTask
+        if (early != null) {
+            partialTask = null
+            val full = clean(t)
+            addLine("You", t)
+            // Same words as the early start: it is already doing it. More or different words: change course.
+            if (MiniCall.words(full) == MiniCall.words(early)) { listen(); return }
+            if (callTaskRunning()) { whileRunning(full); return }
+            handle(t, heard = true); return
+        }
+        if (callTaskRunning()) { addLine("You", t); whileRunning(clean(t)); return }
         addLine("You", t)
         handle(t, heard = true)
     }
@@ -359,6 +421,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         try { tts?.stop() } catch (_: Exception) { }
         val text = clean(raw)
         if (text.isBlank()) { speak("Yes? I'm listening.") { listen() }; return }
+        if (callTaskRunning()) { whileRunning(text); return }
         val canRun = phoneCanRun(text) || (ControllerService.instance == null && looksLikeCommand(text))
         val out = talk.respond(text, mini(), bot(), canRun, Prefs.miniProfile(this))
         if (out.kind == MiniTalk.Kind.COMMAND && out.action.isNotEmpty()) { runLocalAction(out); return }
@@ -384,39 +447,106 @@ class MiniCallActivity : Activity(), RecognitionListener {
             else speak("I can't do that one on the phone.") { listen() }
             return
         }
-        val myTurn = turn
-        busyTurn = true
-        state("Thinking")
-        val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
-        val before = svc.taskCount
         // On the phone only: taught skills and exact commands. Never a cloud model. Otherwise kept for the bot.
         // Polite commands run as their plain form ("can you open Chrome" -> "open Chrome").
         val task = if (out.intent == "polite_command") PhoneCommands.stripPolite(text) else text
+        startCallTask(task)
+    }
+
+    /**
+     * Starts a phone task and keeps the conversation open while it runs: no "working" speech, the microphone
+     * stays on, and you can stop or correct it at any time. Only the final result is spoken.
+     */
+    private fun startCallTask(task: String) {
+        val svc = ControllerService.instance ?: return
+        val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
         val outcome = svc.mini.askOnPhone(task, "call")
-        when (outcome) {
-            "running" -> {
-                val readOnly = Planner.plan(text).let { s -> s.isNotEmpty() && s.all { it is Step.ReadScreen } }
-                Thread({
-                    val start = System.currentTimeMillis()
-                    Thread.sleep(120)
-                    var acked = false
-                    while (svc.isBusy() && System.currentTimeMillis() - start < 60_000) {
-                        if (!acked && System.currentTimeMillis() - start > 900) { acked = true; main.post { if (turn == myTurn) state("Working…") } }
-                        Thread.sleep(60)
-                    }
-                    val result = if (svc.taskCount >= before) svc.lastResult else ""
-                    val said = if (readOnly && result.startsWith("✓")) {
-                        val screen = try { PhoneActions(svc).readScreen() } catch (_: Exception) { "" }
-                        if (screen.isBlank()) "I can't read anything on the screen." else "The screen says: " + screen.replace("\n", ", ").take(300)
-                    } else MiniCall.reply("running", result, bot(), connected)
-                    main.post { if (!ended && turn == myTurn) { busyTurn = false; speak(said) { listen() } } }
-                }, "mini-call-wait").start()
+        if (outcome != "running") { partialTask = null; speak(MiniCall.reply(outcome, "", bot(), connected)) { listen() }; return }
+        val number = svc.taskCount
+        callTask = number
+        state("Working")
+        listen()
+        Thread({
+            val start = System.currentTimeMillis()
+            Thread.sleep(120)
+            while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < 180_000) Thread.sleep(60)
+            if (svc.taskCount != number) return@Thread
+            val result = svc.lastResult
+            val readOnly = Planner.plan(svc.lastTask).let { s -> s.isNotEmpty() && s.all { it is Step.ReadScreen } }
+            val said = if (readOnly && result.startsWith("✓")) {
+                val screen = try { PhoneActions(svc).readScreen() } catch (_: Exception) { "" }
+                if (screen.isBlank()) "I can't read anything on the screen." else "The screen says: " + screen.replace("\n", ", ").take(300)
+            } else MiniCall.reply("running", result, bot(), connected)
+            main.post {
+                if (ended || callTask != number) return@post
+                callTask = -1
+                partialTask = null
+                speak(said) { listen() }
             }
-            else -> {
-                busyTurn = false
-                speak(MiniCall.reply(outcome, "", bot(), connected)) { listen() }
+        }, "mini-call-wait").start()
+    }
+
+    /** "Stop" heard (even mid-sentence): stops the actions and the voice at once, then listens again. */
+    private fun interruptNow() {
+        main.removeCallbacks(partialCommit)
+        ControllerService.instance?.stopTask()
+        try { tts?.stop() } catch (_: Exception) { }
+        speakingText = ""; afterSpeak = null
+        callTask = -1; partialTask = null
+        addLine("You", lastPartial)
+        stopListening()
+        speak(if (Locale.getDefault().language == "es") "Parado." else "Stopped.") { listen() }
+    }
+
+    /** You spoke while a task runs: stop, or change course (old steps dropped). Questions are answered and it keeps going. */
+    private fun whileRunning(text: String) {
+        val svc = ControllerService.instance ?: return
+        when (val h = LiveLoop.hear(text)) {
+            null -> listen()
+            LiveLoop.Heard.Stop -> { lastPartial = text; interruptNow() }
+            is LiveLoop.Heard.Redirect -> {
+                val canRun = phoneCanRun(h.task)
+                val out = MiniTalk().respond(h.task, mini(), bot(), canRun, Prefs.miniProfile(this))
+                if (!canRun && out.kind == MiniTalk.Kind.CHAT) {
+                    // A question mid-task: answer it, the task keeps running.
+                    speak(out.say, out.lang) { listen() }
+                    return
+                }
+                val number = callTask
+                state("Changing course")
+                ControllerService.instance?.overlay?.act("↪", h.task.take(22))
+                Thread({
+                    val r = try { svc.mini.redirectOnPhone(h.task, "call") } catch (_: Exception) { "busy" }
+                    main.post {
+                        if (ended) return@post
+                        when (r) {
+                            "redirected" -> { callTask = svc.taskCount; listen() }
+                            "running" -> { callTask = -1; startWatching(number) }
+                            else -> {
+                                callTask = -1
+                                val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
+                                speak(MiniCall.reply(r, "", bot(), connected)) { listen() }
+                            }
+                        }
+                    }
+                }, "mini-redirect").start()
             }
         }
+    }
+
+    /** The old task stopped and a new one started in its place: follow the new one. */
+    private fun startWatching(@Suppress("UNUSED_PARAMETER") old: Int) {
+        val svc = ControllerService.instance ?: return
+        val number = svc.taskCount
+        callTask = number
+        listen()
+        Thread({
+            val start = System.currentTimeMillis()
+            while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < 180_000) Thread.sleep(60)
+            if (svc.taskCount != number) return@Thread
+            val said = MiniCall.reply("running", svc.lastResult, bot(), false)
+            main.post { if (!ended && callTask == number) { callTask = -1; speak(said) { listen() } } }
+        }, "mini-call-wait").start()
     }
 
     /** Search or follow-up decided by the mini: done on the phone, never sent to the bot. */
@@ -540,13 +670,16 @@ class MiniCallActivity : Activity(), RecognitionListener {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        ControllerService.instance?.let { if (!it.isBusy()) it.overlay.hide() }
         // Back from the browser after a search: keep listening.
         if (ttsReady && !ended && !busyTurn && !listening && afterSpeak == null) main.postDelayed({ listen() }, 150)
     }
 
     override fun onPause() {
-        stopListening()
-        showLive("")
+        // The call goes on while another app is in front (CallMicService keeps the microphone allowed).
+        resumed = false
+        if (!ended) ControllerService.instance?.overlay?.act("👂", "")
         super.onPause()
     }
 
@@ -556,6 +689,8 @@ class MiniCallActivity : Activity(), RecognitionListener {
         main.removeCallbacksAndMessages(null)
         try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) { }
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) { }
+        CallMicService.stop(this)
+        ControllerService.instance?.let { if (!it.isBusy()) it.overlay.hide() }
         WakeWordService.pausedForCall = false
         if (Prefs.wake(this)) try { WakeWordService.start(this) } catch (_: Exception) { }
         super.onDestroy()

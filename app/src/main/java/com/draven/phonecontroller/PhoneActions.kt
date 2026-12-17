@@ -98,7 +98,11 @@ class PhoneActions(private val svc: ControllerService) {
         var n: AccessibilityNodeInfo? = e.node
         var depth = 0
         while (n != null && depth < 8) {
-            if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                // Ripple only where a tap was really sent (the click action returned true).
+                if (!e.bounds.isEmpty) svc.overlay.ripple(e.bounds.exactCenterX(), e.bounds.exactCenterY())
+                return true
+            }
             n = n.parent
             depth++
         }
@@ -109,7 +113,9 @@ class PhoneActions(private val svc: ControllerService) {
     fun tapAt(x: Float, y: Float): Boolean {
         val p = Path()
         p.moveTo(x, y)
-        return gesture(GestureDescription.StrokeDescription(p, 0, 60))
+        val ok = gesture(GestureDescription.StrokeDescription(p, 0, 60))
+        if (ok) svc.overlay.ripple(x, y)
+        return ok
     }
 
     private fun gesture(stroke: GestureDescription.StrokeDescription): Boolean {

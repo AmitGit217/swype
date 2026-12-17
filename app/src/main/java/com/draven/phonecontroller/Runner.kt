@@ -1,55 +1,123 @@
 package com.draven.phonecontroller
 
-/** Runs one task on a worker thread: local planner (free) or the chosen model. Every risky step asks first. */
+/**
+ * Runs one task on a worker thread: local planner (free) or the chosen model. Every risky step asks first.
+ *
+ * 0.3.8, continuous instead of turn by turn:
+ *  - the screen is watched from accessibility events the whole time ([ScreenWatch]); each action uses the
+ *    newest screen, and a tap target that is still loading is waited for on the live screen (no fixed sleeps),
+ *  - every action has an expected result and is checked against a screen read after it; it is "sent" first and
+ *    "verified" only when that newer screen shows it ([LiveTask], [LiveLoop.verify]),
+ *  - bounded retries, never for a tap that needed your OK or for Back / Home,
+ *  - you can correct it while it runs ([redirect]): old steps are dropped at once, steps already done the same
+ *    way are kept, and it goes on from the screen as it is now.
+ */
 class Runner(private val svc: ControllerService, private val task: String, private val source: String) : Thread("draven-runner") {
     @Volatile var stopped = false
         private set
     @Volatile var result = "✓ Done"
         private set
+    val state = LiveTask(task)
     private val act = PhoneActions(svc)
+    @Volatile private var redirected = false
+    private var unverified = 0
+    /** Steps verified so far for the current objective, in order. */
+    private val chainDone = ArrayList<String>()
 
     fun requestStop() {
         stopped = true
+        state.status = TaskStatus.CANCELLED
         result = "■ Stopped"
         svc.overlay.cancelPending()
+        svc.watch.poke()
         interrupt()
     }
 
+    /** The user said something new while this runs. Picked up between actions and inside every wait. */
+    fun redirect(newTask: String) {
+        state.redirect(newTask)
+        redirected = true
+        svc.overlay.cancelPending()
+        svc.watch.poke()
+    }
+
+    private class Redirected : RuntimeException()
+
     override fun run() {
         svc.overlay.show()
-        svc.overlay.status("▶ " + task.take(70))
+        svc.overlay.act("▶", task.take(22))
         StepLog.add("▶ Task (" + source + "): " + task)
+        var objective = task
         try {
-            val steps = Planner.plan(task)
-            val cfg = Prefs.model(svc)
-            when {
-                steps.isEmpty() -> fail("Empty task")
-                steps.any { it is Step.NeedsModel } && cfg.provider != Provider.DEMO -> runModel(cfg)
-                else -> runLocal(steps)
+            while (true) {
+                try {
+                    state.status = TaskStatus.PLANNING
+                    runObjective(objective)
+                    break
+                } catch (r: Redirected) {
+                    redirected = false
+                    val next = state.takeRedirect() ?: break
+                    StepLog.add("↪ You changed it: " + next)
+                    svc.overlay.act("↪", next.take(22))
+                    objective = next
+                    result = "✓ Done"
+                }
+            }
+            if (!stopped && result.startsWith("✓")) {
+                state.status = TaskStatus.COMPLETED
+                if (unverified > 0) result = "✓ Done · " + unverified + " step" + (if (unverified == 1) "" else "s") + " not confirmed on screen"
             }
         } catch (e: InterruptedException) {
             result = "■ Stopped"
         } catch (e: Exception) {
             fail("Error: " + (e.message ?: e.javaClass.simpleName))
         } finally {
+            svc.overlay.clearTarget()
             StepLog.add(result)
             svc.onRunnerDone(this)
+        }
+    }
+
+    private fun runObjective(objective: String) {
+        val steps = Planner.plan(objective)
+        val cfg = Prefs.model(svc)
+        state.status = TaskStatus.EXECUTING
+        when {
+            steps.isEmpty() -> fail("Empty task")
+            steps.any { it is Step.NeedsModel } && cfg.provider != Provider.DEMO -> runModel(cfg, objective)
+            else -> runLocal(steps)
         }
     }
 
     private fun fail(msg: String) {
         StepLog.add("✗ " + msg)
         result = "✗ " + msg
+        state.status = TaskStatus.FAILED
+        svc.overlay.act("✗", msg.take(22))
+    }
+
+    private fun checkpoint() {
+        if (stopped) throw InterruptedException()
+        if (redirected) throw Redirected()
     }
 
     private fun pause(ms: Long) {
-        if (stopped) throw InterruptedException()
-        sleep(ms)
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) { checkpoint(); sleep(minOf(80L, end - System.currentTimeMillis()).coerceAtLeast(1L)) }
+        checkpoint()
+    }
+
+    private fun settle(afterSeq: Long, maxMs: Long = LiveLoop.VERIFY_MS) {
+        svc.watch.awaitSettle(afterSeq, maxMs) { stopped || redirected }
+        checkpoint()
     }
 
     private fun confirm(question: String): Boolean {
+        state.status = TaskStatus.WAITING
         StepLog.add("⚠ Needs your OK: " + question)
         val ok = svc.confirmFromRemote(question)
+        state.status = TaskStatus.EXECUTING
+        checkpoint()
         StepLog.add(if (ok) "✔ You confirmed" else "✖ Cancelled")
         if (!ok) result = "✖ Cancelled by you"
         return ok
@@ -66,90 +134,162 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         return confirm("Type into a password / PIN field?")
     }
 
+    /** Looks for a label on the live screen; waits for it to appear (page still loading) instead of failing at once. */
+    private fun findLive(label: String, editableOnly: Boolean = false): UiElement? {
+        val end = System.currentTimeMillis() + LiveLoop.FIND_WAIT_MS
+        while (true) {
+            checkpoint()
+            val seq = svc.watch.seq
+            act.find(label, svc.watch.elements(), editableOnly)?.let { return it }
+            if (System.currentTimeMillis() >= end) return null
+            svc.watch.awaitSettle(seq, 400) { stopped || redirected }
+        }
+    }
+
     private fun runLocal(steps: List<Step>) {
-        for ((i, s) in steps.withIndex()) {
-            if (stopped) return
-            svc.overlay.status((i + 1).toString() + "/" + steps.size + "  " + s.describe())
+        val plan = steps.map { it.describe() }
+        val start = LiveLoop.resumeIndex(chainDone.toList(), plan)
+        if (start == 0) chainDone.clear()
+        else StepLog.add("  already done: " + plan.take(start).joinToString(", "))
+        for (i in start until steps.size) {
+            checkpoint()
+            val s = steps[i]
+            svc.overlay.act(LiveLoop.icon(s), LiveLoop.short(s))
             StepLog.add("→ " + s.describe())
             val err = execLocal(s)
             if (err == CANCELLED) return
             if (err != null) { fail(err); return }
-            pause(if (s is Step.Open) 1800 else 700)
+            chainDone.add(s.describe())
         }
     }
 
-    private fun execLocal(s: Step): String? = when (s) {
-        is Step.Tap -> {
-            val e = act.find(s.label)
-            when {
-                e == null -> "Can't see \"" + s.label + "\" on the screen"
-                !gateTap(e) -> CANCELLED
-                !act.click(e) -> "Tap failed"
-                else -> null
-            }
-        }
-        is Step.Type -> {
-            val els = act.snapshot()
-            var e: UiElement? = null
-            if (s.into != null) {
-                e = act.find(s.into, els, editableOnly = true)
-                if (e == null) act.find(s.into, els)?.let { act.click(it); sleep(400); e = act.focusedInput() }
-            }
-            if (e == null && s.into == null) e = act.focusedInput() ?: els.firstOrNull { it.editable }
-            val t = e
-            when {
-                t == null -> "No text field found" + (s.into?.let { " for \"" + it + "\"" } ?: "")
-                !gateType(t) -> CANCELLED
-                !act.typeInto(t, s.text) -> "Typing failed"
-                else -> null
-            }
-        }
-        is Step.Scroll -> if (act.scroll(s.down)) null else "Nothing to scroll"
-        is Step.Back -> if (act.back()) null else "Back failed"
-        is Step.Home -> if (act.home()) null else "Home failed"
-        is Step.Open -> {
-            if (act.findApp(s.app) != null) {
-                val (err, front) = act.openAppVerified(s.app)
-                if (err == null) { StepLog.add("  opened " + s.app + " (in front: " + front + ")"); null } else err
-            } else {
-                val e = act.find(s.app)
-                when {
-                    e == null -> "No app called \"" + s.app + "\""
-                    !gateTap(e) -> CANCELLED
-                    !act.click(e) -> "Couldn't open \"" + s.app + "\""
-                    else -> null
+    /** One action: newest screen, send, wait for the screen to react, check it, retry only when safe. */
+    private fun execLocal(s: Step): String? {
+        var attempt = 0
+        while (true) {
+            checkpoint()
+            val out = sendOnce(s)
+            when (out) {
+                is Sent.Error -> return out.msg
+                Sent.Cancelled -> return CANCELLED
+                Sent.Verified -> return null
+                is Sent.NotShown -> {
+                    if (LiveLoop.retryable(s, out.risky) && attempt < LiveLoop.MAX_RETRIES) {
+                        attempt++
+                        StepLog.add("  ↻ no change on screen, trying once more")
+                        continue
+                    }
+                    if (s is Step.Type) return "Typed, but the field doesn't show the text"
+                    if (s is Step.Open) return "\"" + s.app + "\" didn't come to the front"
+                    unverified++
+                    StepLog.add("  ? sent, but the screen didn't show it" + if (out.risky) " (not repeated: it may have worked)" else "")
+                    return null
                 }
             }
         }
-        is Step.Search -> act.webSearch(s.query, s.chrome)
-        is Step.Wait -> { pause(s.seconds * 1000L); null }
-        is Step.ReadScreen -> { StepLog.add("📄 Screen:\n" + act.readScreen()); null }
-        is Step.NeedsModel -> "Demo mode can't do \"" + s.original + "\". Use tap / type / scroll / back / home / open / read screen, or pick a model in ⚙"
     }
 
-    private fun runModel(cfg: ModelConfig) {
+    private sealed class Sent {
+        object Verified : Sent()
+        object Cancelled : Sent()
+        data class NotShown(val risky: Boolean) : Sent()
+        data class Error(val msg: String) : Sent()
+    }
+
+    /** Sends one action and checks it against a screen read after it (never an older one). */
+    private fun sendOnce(s: Step): Sent {
+        var risky = false
+        var target: UiElement? = null
+        var expect: Expect = LiveLoop.expect(s)
+        when (s) {
+            is Step.Tap -> {
+                target = findLive(s.label) ?: return Sent.Error("Can't see \"" + s.label + "\" on the screen")
+                risky = Safety.riskReason(target.safetyText()) != null
+                svc.overlay.target(target.bounds, svc.watch.seq)
+                pause(220)
+                if (!gateTap(target)) return Sent.Cancelled
+            }
+            is Step.Type -> {
+                var e: UiElement? = null
+                if (s.into != null) {
+                    e = findLive(s.into, editableOnly = true)
+                    if (e == null) act.find(s.into, svc.watch.elements())?.let { act.click(it); settle(svc.watch.seq, 800); e = act.focusedInput() }
+                }
+                if (e == null && s.into == null) e = act.focusedInput() ?: svc.watch.elements().firstOrNull { it.editable }
+                target = e ?: return Sent.Error("No text field found" + (s.into?.let { " for \"" + it + "\"" } ?: ""))
+                svc.overlay.target(target.bounds, svc.watch.seq)
+                if (!gateType(target)) return Sent.Cancelled
+                // A password is checked by the field being there, not by reading it back.
+                if (target.password) expect = Expect.ScreenChanges
+            }
+            is Step.Open -> {
+                if (act.findApp(s.app) == null) {
+                    target = findLive(s.app) ?: return Sent.Error("No app called \"" + s.app + "\"")
+                    if (!gateTap(target)) return Sent.Cancelled
+                } else expect = Expect.AppInFront(act.findApp(s.app)!!.pkg)
+            }
+            is Step.Wait -> { pause(s.seconds * 1000L); return Sent.Verified }
+            is Step.ReadScreen -> { StepLog.add("📄 Screen:\n" + act.readScreen()); return Sent.Verified }
+            is Step.NeedsModel -> return Sent.Error("Demo mode can't do \"" + s.original + "\". Use tap / type / scroll / back / home / open / read screen, or pick a model in ⚙")
+            else -> { }
+        }
+        checkpoint()
+        val before = svc.watch.sig()
+        val seq0 = svc.watch.seq
+        val actionAt = System.currentTimeMillis()
+        val rec = state.record(s.describe(), actionAt)
+        val sentOk: String? = when (s) {
+            is Step.Tap -> if (act.click(target!!)) null else "Tap failed"
+            is Step.Type -> if (act.typeInto(target!!, s.text)) null else "Typing failed"
+            is Step.Scroll -> if (act.scroll(s.down)) null else "Nothing to scroll"
+            is Step.Back -> if (act.back()) null else "Back failed"
+            is Step.Home -> if (act.home()) null else "Home failed"
+            is Step.Open -> if (target != null) { if (act.click(target)) null else "Couldn't open \"" + s.app + "\"" }
+                else act.openAppVerified(s.app).first
+            is Step.Search -> act.webSearch(s.query, s.chrome)
+            else -> null
+        }
+        svc.overlay.clearTarget()
+        if (sentOk != null) { svc.overlay.mark(target?.bounds, false); return Sent.Error(sentOk) }
+        rec.sent = true
+        settle(seq0, if (s is Step.Search || s is Step.Open) 3500 else LiveLoop.VERIFY_MS)
+        val after = svc.watch.sig()
+        val v = LiveLoop.verify(expect, before, after, actionAt)
+        if (v == Verdict.VERIFIED) {
+            rec.verified = true
+            svc.overlay.mark(target?.bounds, true)
+            if (s is Step.Open) StepLog.add("  opened " + s.app + " (in front: " + after.pkg + ")")
+            return Sent.Verified
+        }
+        rec.note = "screen did not show it"
+        return Sent.NotShown(risky)
+    }
+
+    private fun runModel(cfg: ModelConfig, firstObjective: String) {
         StepLog.add("🤖 Using " + cfg.provider.label + " · " + cfg.model)
         val history = ArrayList<String>()
         var invalid = 0
+        val objective = firstObjective
         for (i in 1..AgentProtocol.MAX_STEPS) {
-            if (stopped) return
-            val els = act.snapshot()
-            svc.overlay.status("🤖 Thinking… step " + i)
-            val raw = ModelClient.complete(cfg, AgentProtocol.SYSTEM, AgentProtocol.userPrompt(task, act.describeForModel(els), history))
-            if (stopped) return
+            checkpoint()
+            // Newest screen, read after the last action settled (never an older one).
+            val els = svc.watch.elements()
+            svc.overlay.act("🧠", "")
+            val raw = ModelClient.complete(cfg, AgentProtocol.SYSTEM, AgentProtocol.userPrompt(objective, act.describeForModel(els), history))
+            checkpoint()
             val a = AgentProtocol.parse(raw)
             StepLog.add("🤖 " + a.describe())
-            svc.overlay.status("🤖 " + a.describe())
+            if (a is AgentAction.Done) { if (a.answer.isNotBlank()) StepLog.add("💬 " + a.answer); return }
+            if (a is AgentAction.Invalid) {
+                invalid++
+                if (invalid >= 3) { fail("Model gave 3 bad replies"); return }
+                history.add(a.describe() + " → invalid reply"); continue
+            }
+            val before = svc.watch.sig()
+            val seq0 = svc.watch.seq
+            val at = System.currentTimeMillis()
+            val rec = state.record(a.describe(), at)
             val err: String? = when (a) {
-                is AgentAction.Done -> {
-                    if (a.answer.isNotBlank()) StepLog.add("💬 " + a.answer)
-                    return
-                }
-                is AgentAction.Invalid -> {
-                    invalid++
-                    if (invalid >= 3) { fail("Model gave 3 bad replies"); return }
-                    "invalid reply"
-                }
                 is AgentAction.Tap -> {
                     val e = a.index?.let { els.getOrNull(it) } ?: a.label?.let { act.find(it, els) }
                     when {
@@ -169,16 +309,26 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                         else -> null
                     }
                 }
-                is AgentAction.Scroll -> execLocal(Step.Scroll(a.down))
-                is AgentAction.Back -> execLocal(Step.Back)
-                is AgentAction.Home -> execLocal(Step.Home)
-                is AgentAction.Open -> execLocal(Step.Open(a.app))
-                is AgentAction.Wait -> execLocal(Step.Wait(a.seconds))
+                is AgentAction.Scroll -> if (act.scroll(a.down)) null else "nothing to scroll"
+                is AgentAction.Back -> if (act.back()) null else "back failed"
+                is AgentAction.Home -> if (act.home()) null else "home failed"
+                is AgentAction.Open -> act.openAppVerified(a.app).first
+                is AgentAction.Wait -> { pause(a.seconds * 1000L); null }
+                else -> null
             }
             if (err == CANCELLED) return
-            history.add(a.describe() + " → " + (err ?: "ok"))
+            var outcome = err ?: "sent"
+            if (err == null) {
+                rec.sent = true
+                settle(seq0)
+                val after = svc.watch.sig()
+                val changed = LiveLoop.verify(Expect.ScreenChanges, before, after, at) == Verdict.VERIFIED
+                rec.verified = changed || a is AgentAction.Wait
+                outcome = if (rec.verified) "ok, screen changed" else "sent, but the screen did not change"
+            }
+            // The model sees what really happened and replans from the new screen.
+            history.add(a.describe() + " → " + outcome)
             if (err != null) StepLog.add("  ✗ " + err)
-            pause(900)
         }
         fail("Stopped after " + AgentProtocol.MAX_STEPS + " steps")
     }

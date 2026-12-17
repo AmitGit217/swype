@@ -33,6 +33,12 @@ class ControllerService : AccessibilityService() {
     lateinit var live: LiveSession
         private set
     val mini: MiniAgent by lazy { MiniAgent(this) }
+    /** Continuous screen watch from accessibility events (0.3.8). */
+    val watch: ScreenWatch by lazy { ScreenWatch(this) }
+    /** Short repeating refresh while a task runs, for apps that change without events. */
+    private val refresher = object : Runnable {
+        override fun run() { if (runner != null) { Thread({ try { watch.refreshTick() } catch (_: Exception) { } }, "swype-refresh").start(); main.postDelayed(this, 700) } }
+    }
     @Volatile var lastTask = ""
     @Volatile var lastSource = ""
         private set
@@ -45,6 +51,7 @@ class ControllerService : AccessibilityService() {
         super.onServiceConnected()
         overlay = Overlay(this)
         overlay.onStop = { stopTask() }
+        overlay.screenSeq = { watch.seq }
         instance = this
         live = LiveSession(this) { remote }
         mini.start()
@@ -72,7 +79,9 @@ class ControllerService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event != null && this::live.isInitialized) live.onAccessibilityEvent(event)
+        if (event == null) return
+        try { watch.onEvent(event) } catch (_: Exception) { }
+        if (this::live.isInitialized) live.onAccessibilityEvent(event)
     }
     override fun onInterrupt() { stopTask() }
 
@@ -102,10 +111,25 @@ class ControllerService : AccessibilityService() {
         lastResult = ""
         taskCount++
         r.start()
+        main.removeCallbacks(refresher); main.postDelayed(refresher, 700)
         return true
     }
 
-    fun stopTask() { runner?.requestStop() }
+    fun stopTask() { runner?.requestStop(); if (this::overlay.isInitialized) overlay.clearTarget() }
+
+    /**
+     * The user corrected the running task (spoke again mid-task). The runner drops its old steps and goes on
+     * from the current screen with the new task. Returns false when nothing is running.
+     */
+    @Synchronized
+    fun redirectTask(task: String, source: String): Boolean {
+        val r = runner ?: return false
+        if (task.isBlank()) return false
+        lastTask = task.trim(); lastSource = source
+        r.redirect(task.trim())
+        watch.poke()
+        return true
+    }
 
     @Synchronized
     fun onRunnerDone(r: Runner) {

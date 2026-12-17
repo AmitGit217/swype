@@ -91,6 +91,12 @@
             android:turnScreenOn="true"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Keeps the call listening while Swype works in another app (0.3.8) -->
+        <service
+            android:name=".CallMicService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
         <service
             android:name=".WakeWordService"
             android:exported="false"

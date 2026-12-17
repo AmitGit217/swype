@@ -144,6 +144,21 @@ class MiniAgent(private val svc: ControllerService) {
      * Voice conversation with the mini: like ask(), but never uses a cloud/user model. Taught skills and exact
      * commands run here on the phone; anything else is kept and pushed for the connected bot.
      */
+    /**
+     * The user spoke again while a task runs: the running task changes direction (old steps dropped).
+     * "redirected" when the phone can do the new request, else the old task stops and this returns what
+     * [askOnPhone] did with it.
+     */
+    fun redirectOnPhone(task: String, source: String): String {
+        val plan = MiniBrains.plan(task, skills())
+        if (plan is MiniPlan.Run && svc.redirectTask(plan.script, source)) {
+            StepLog.add("↪ " + name() + " changed course: " + task.take(60))
+            return "redirected"
+        }
+        if (svc.isBusy()) { svc.stopTask(); val end = System.currentTimeMillis() + 3000; while (svc.isBusy() && System.currentTimeMillis() < end) Thread.sleep(40) }
+        return askOnPhone(task, source)
+    }
+
     fun askOnPhone(task: String, source: String): String {
         val plan = MiniBrains.plan(task, skills())
         if (plan is MiniPlan.Run) {
