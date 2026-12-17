@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Draven Phone</string>
+    <string name="service_label">Draven Phone Controller</string>
+    <string name="service_description">Lets Draven Phone read what is on the screen and tap, type, scroll, go back and go home for the tasks you start. It only acts while a task is running, and it asks you before sending, deleting, paying, submitting a purchase or typing into a password field.</string>
+    <string name="setup_text">1. Tap the button below.
+2. Find Draven Phone Controller (Samsung: under Installed apps).
+3. Turn it On and tap Allow.
+
+Switch greyed out (Android 13+)? Settings → Apps → Draven Phone → ⋮ → Allow restricted settings, then try again.</string>
+    <string name="examples">open WhatsApp, tap Search, type "Mom"
+home, open Chrome, tap Search, type "flamenco sevilla"
+scroll down, scroll down, go back
+open Settings, tap Battery, read screen
+
+Split steps with commas, "then" or new lines. Put text with commas in quotes. Pick a model in ⚙ for free-form tasks.</string>
+</resources>
