@@ -46,6 +46,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         private const val MIC = 11
         /** A partial result that the mini understands and that doesn't change for this long is acted on. */
         private const val PARTIAL_STABLE_MS = 450L
+        private val EARLY_INTENTS = setOf("greeting", "how_are_you", "identity", "thanks", "there", "time", "date", "capabilities")
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -70,6 +71,9 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private var lastPartial = ""
     private val partialCommit = Runnable { commitPartial() }
     private var speechNote = ""
+    private val talk = MiniTalk()
+    private var voiceLang = ""
+    private var offlineVoice = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -93,6 +97,18 @@ class MiniCallActivity : Activity(), RecognitionListener {
 
     private fun mini() = Prefs.miniLabel(this)
     private fun bot() = Prefs.botLabel(this).replaceFirstChar { it.uppercase() }
+
+    /** Can the mini run this on the phone itself (taught skill or exact command)? */
+    private fun phoneCanRun(t: String): Boolean {
+        val svc = ControllerService.instance ?: return false
+        return try { MiniBrains.plan(t, svc.mini.skills()) is MiniPlan.Run } catch (_: Exception) { false }
+    }
+
+    /** Commands the mini would run if Accessibility were on. */
+    private fun looksLikeCommand(t: String): Boolean {
+        val steps = Planner.plan(t)
+        return steps.isNotEmpty() && steps.none { it is Step.NeedsModel }
+    }
 
     private fun buildUi() {
         val d = resources.displayMetrics.density
@@ -144,14 +160,7 @@ class MiniCallActivity : Activity(), RecognitionListener {
         ttsReady = st == TextToSpeech.SUCCESS
         if (ttsReady) {
             val t = tts!!
-            try { if (t.setLanguage(Locale.getDefault()) < 0) t.setLanguage(Locale.US) } catch (_: Exception) { }
-            // Prefer a voice stored on the phone, so speaking doesn't wait for the network.
-            try {
-                val lang = t.voice?.locale?.language ?: Locale.getDefault().language
-                val local: Voice? = t.voices?.filter { !it.isNetworkConnectionRequired && it.locale.language == lang }
-                    ?.minByOrNull { it.latency }
-                if (local != null) t.voice = local
-            } catch (_: Exception) { }
+            useVoice(if (Locale.getDefault().language == "es") "es" else "en")
             t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
                 override fun onDone(id: String?) { main.post { spoken(id) } }
@@ -164,10 +173,34 @@ class MiniCallActivity : Activity(), RecognitionListener {
         else speak("Hi, I'm " + mini() + ". I'm here.") { listen() }
     }
 
-    private fun speak(text: String, then: (() -> Unit)? = null) {
+    /**
+     * Best voice Android text-to-speech already has on the phone for this language: stored on the device
+     * (no network), installed, highest quality, then lowest delay. Never an online or paid voice.
+     */
+    private fun useVoice(lang: String) {
+        val t = tts ?: return
+        if (!ttsReady || lang == voiceLang) return
+        voiceLang = lang
+        try {
+            val locale = if (lang == "es") Locale("es", "ES") else Locale.US
+            if (t.setLanguage(locale) < 0) t.setLanguage(Locale.getDefault())
+            val voices = t.voices ?: return
+            fun installed(v: Voice) = !v.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+            val sameLang = voices.filter { it.locale.language == lang && installed(it) }
+            val local = sameLang.filter { !it.isNetworkConnectionRequired }
+                .sortedWith(compareByDescending<Voice> { it.locale.country == locale.country }.thenByDescending { it.quality }.thenBy { it.latency })
+                .firstOrNull()
+            offlineVoice = local != null
+            if (local != null) t.voice = local
+            // No offline voice for this language: keep the engine default rather than pick an online voice.
+        } catch (_: Exception) { }
+    }
+
+    private fun speak(text: String, lang: String = "", then: (() -> Unit)? = null) {
         if (ended) return
         stopListening()
         addLine(mini(), text)
+        if (lang.isNotBlank()) useVoice(lang)
         afterSpeak = then
         if (!ttsReady) { main.postDelayed({ spoken(null) }, 300); return }
         val id = "u" + (++utteranceSeq)
@@ -226,9 +259,8 @@ class MiniCallActivity : Activity(), RecognitionListener {
     private fun localOnly(text: String): Boolean {
         val t = clean(text)
         if (t.isBlank()) return false
-        if (MiniCall.isHangup(t) || MiniCall.smallTalk(t, mini(), bot()) != null) return true
-        val svc = ControllerService.instance ?: return false
-        return MiniBrains.plan(t, svc.mini.skills()) is MiniPlan.Run
+        val o = MiniTalk().respond(t, mini(), bot(), phoneCanRun(t))
+        return o.kind == MiniTalk.Kind.HANGUP || (o.kind == MiniTalk.Kind.CHAT && MiniCall.words(t).size <= 4 && o.intent in EARLY_INTENTS) || phoneCanRun(t)
     }
 
     /** Drop the wake name if the user repeats it inside the conversation. */
@@ -300,14 +332,26 @@ class MiniCallActivity : Activity(), RecognitionListener {
         try { tts?.stop() } catch (_: Exception) { }
         val text = clean(raw)
         if (text.isBlank()) { speak("Yes? I'm listening.") { listen() }; return }
-        if (MiniCall.isHangup(text)) { busyTurn = true; speak("Bye.") { finish() }; return }
-        MiniCall.smallTalk(text, mini(), bot())?.let { s ->
-            val said = if (s != "PROFILE") s else Prefs.miniProfile(this).ifBlank { bot() + " hasn't given me instructions yet." }
-            speak(said) { listen() }; return
+        val canRun = phoneCanRun(text) || (ControllerService.instance == null && looksLikeCommand(text))
+        val out = talk.respond(text, mini(), bot(), canRun, Prefs.miniProfile(this))
+        when (out.kind) {
+            MiniTalk.Kind.HANGUP -> { busyTurn = true; speak(out.say, out.lang) { finish() }; return }
+            MiniTalk.Kind.CHAT -> { speak(out.say, out.lang) { listen() }; return }
+            MiniTalk.Kind.BIG -> {
+                val svc = ControllerService.instance
+                if (svc != null) svc.mini.askOnPhone(text, "call")
+                val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
+                speak(MiniCall.reply("for_bot", "", bot(), connected, out.lang), out.lang) { listen() }; return
+            }
+            MiniTalk.Kind.COMMAND -> { }
         }
 
         val svc = ControllerService.instance
-        if (svc == null) { speak(MiniCall.reply("no_controller", "", bot(), false)) { listen() }; return }
+        if (svc == null) {
+            if (looksLikeCommand(text)) speak(MiniCall.reply("no_controller", "", bot(), false)) { listen() }
+            else speak("I can't do that one on the phone.") { listen() }
+            return
+        }
         val myTurn = turn
         busyTurn = true
         state("Thinking")

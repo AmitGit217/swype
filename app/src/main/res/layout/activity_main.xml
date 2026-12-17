@@ -375,33 +375,33 @@
             android:visibility="gone">
             <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="CONNECTION" />
             <Switch android:id="@+id/remoteSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Remote control" />
-            <Switch android:id="@+id/wakeSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Listen for the wake name" />
-            <Switch android:id="@+id/wakeCallSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Start a voice chat when I say it" />
-            <TextView style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textSize="12sp" android:text="Remote control turns on by itself once Swype is allowed to see and tap. Turn it off here to disconnect your bot." />
+            <Switch android:id="@+id/wakeSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Wake listening" />
+            <Switch android:id="@+id/wakeCallSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Open mini call on wake" />
+            <TextView style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textSize="12sp" android:text="Remote control turns on by itself once Swype is allowed to see and tap. Turn it off here to disconnect your bot." android:visibility="gone" />
 
-            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="MODEL" />
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="MODEL" android:visibility="gone" />
             <Spinner
                 android:id="@+id/provider"
                 android:layout_width="match_parent"
                 android:layout_height="48dp"
                 android:layout_marginTop="8dp"
-                android:background="@drawable/bg_field" />
-            <EditText android:id="@+id/model" style="@style/Field" android:hint="Model" />
-            <EditText android:id="@+id/baseUrl" style="@style/Field" android:hint="Base URL" android:inputType="textUri" />
-            <EditText android:id="@+id/apiKey" style="@style/Field" android:hint="API key" android:inputType="textPassword" />
-            <TextView android:id="@+id/providerHint" style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:textSize="12sp" />
+                android:background="@drawable/bg_field" android:visibility="gone" />
+            <EditText android:id="@+id/model" style="@style/Field" android:hint="Model" android:visibility="gone" />
+            <EditText android:id="@+id/baseUrl" style="@style/Field" android:hint="Base URL" android:inputType="textUri" android:visibility="gone" />
+            <EditText android:id="@+id/apiKey" style="@style/Field" android:hint="API key" android:inputType="textPassword" android:visibility="gone" />
+            <TextView android:id="@+id/providerHint" style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:textSize="12sp" android:visibility="gone" />
 
             <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="WAKE NAME" />
             <EditText android:id="@+id/wakeNameField" style="@style/Field" android:hint="Your bot's name" android:inputType="textPersonName|textCapWords" />
-            <TextView style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:textSize="12sp" android:text="Leave empty to use the name your paired bot gives. Listening stays off until you turn it on." />
+            <TextView style="@style/T.Body" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:textSize="12sp" android:text="Leave empty to use the name your paired bot gives. Listening stays off until you turn it on." android:visibility="gone" />
 
-            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="RELAY" />
-            <EditText android:id="@+id/relayUrl" style="@style/Field" android:hint="https://ntfy.sh (default)" android:inputType="textUri" />
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="RELAY" android:visibility="gone" />
+            <EditText android:id="@+id/relayUrl" style="@style/Field" android:hint="https://ntfy.sh (default)" android:inputType="textUri" android:visibility="gone" />
             <Button android:id="@+id/save" style="@style/Btn.Primary" android:layout_width="match_parent" android:layout_marginTop="12dp" android:text="Save" />
 
-            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="20dp" android:text="OTHER AGENTS ON THIS PHONE" />
-            <Switch android:id="@+id/allowIntents" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Accept tasks from other apps" />
-            <Switch android:id="@+id/localServer" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Local endpoint on 127.0.0.1" />
+            <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="20dp" android:text="OTHER AGENTS ON THIS PHONE" android:visibility="gone" />
+            <Switch android:id="@+id/allowIntents" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Accept tasks from other apps" android:visibility="gone" />
+            <Switch android:id="@+id/localServer" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:text="Local endpoint on 127.0.0.1" android:visibility="gone" />
             <TextView
                 android:id="@+id/agentInfo"
                 android:layout_width="match_parent"
@@ -412,14 +412,15 @@
                 android:fontFamily="monospace"
                 android:textColor="@color/ink2"
                 android:textSize="11sp"
-                android:textIsSelectable="true" />
+                android:textIsSelectable="true" android:visibility="gone" />
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:orientation="horizontal">
-                <Button android:id="@+id/copyToken" style="@style/Btn.Soft" android:layout_width="0dp" android:layout_weight="1" android:layout_marginEnd="8dp" android:text="Copy pair code" />
-                <Button android:id="@+id/newToken" style="@style/Btn.Soft" android:layout_width="0dp" android:layout_weight="1" android:text="New pair code" />
+                android:orientation="horizontal"
+                android:visibility="gone">
+                <Button android:id="@+id/copyToken" style="@style/Btn.Soft" android:layout_width="0dp" android:layout_weight="1" android:layout_marginEnd="8dp" android:text="Copy pair code" android:visibility="gone" />
+                <Button android:id="@+id/newToken" style="@style/Btn.Soft" android:layout_width="0dp" android:layout_weight="1" android:text="New pair code" android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

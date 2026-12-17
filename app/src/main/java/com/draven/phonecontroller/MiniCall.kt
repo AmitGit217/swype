@@ -69,7 +69,7 @@ object MiniCall {
     }
 
     /** Short spoken reply for what the mini did with a request. */
-    fun reply(outcome: String, result: String, bot: String, connected: Boolean): String = when (outcome) {
+    fun reply(outcome: String, result: String, bot: String, connected: Boolean, lang: String = "en"): String = when (outcome) {
         "running" -> {
             val r = result.replace(Regex("^[^\\p{L}\\p{N}]+"), "").trim()
             when {
@@ -78,7 +78,10 @@ object MiniCall {
             }
         }
         "busy" -> "I'm busy with another task. Try again in a moment."
-        "for_bot" -> if (connected) "That's a big one, so I sent it to " + bot + "."
+        "for_bot" -> if (lang == "es") {
+                if (connected) "Eso es algo grande, así que se lo mandé a " + bot + "."
+                else "Eso es algo grande. Lo guardé para " + bot + " y se lo mando cuando se conecte."
+            } else if (connected) "That's a big one, so I sent it to " + bot + "."
             else "That's a big one. I kept it for " + bot + " and will send it when " + bot + " connects."
         "no_controller" -> "Turn on Swype in Accessibility first, so I can tap for you."
         else -> "I didn't understand that."
