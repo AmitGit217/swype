@@ -37,9 +37,10 @@ class Mouth(private val ctx: Context) {
     private val audio = LinkedBlockingQueue<Triple<Int, FloatArray, Int>>()
     private val pending = AtomicInteger(0)
     @Volatile private var track: AudioTrack? = null
-    /** Frames written since the track was last flushed (its playback head counts from there). */
-    @Volatile private var written = 0L
-    @Volatile private var routeChecked = false
+    /** Frames written since the track was last flushed (owned exclusively by playLoop). */
+    private var written = 0L
+    private var lastPlayedGen = -1
+    @Volatile private var routeChecksLeft = 0
     private var onDone: (() -> Unit)? = null
     @Volatile private var lang = "en"
     private val unsaid = ArrayList<String>()
@@ -70,7 +71,7 @@ class Mouth(private val ctx: Context) {
         val parts = VoiceText.sentences(text)
         if (parts.isEmpty()) { finish(gen); return }
         speaking = true
-        routeChecked = false
+        routeChecksLeft = 6
         val g = gen
         synchronized(unsaid) { unsaid.clear(); unsaid.addAll(parts) }
         pending.set(parts.size)
@@ -102,7 +103,6 @@ class Mouth(private val ctx: Context) {
         synchronized(unsaid) { unsaid.clear() }
         synchronized(fallbackWaiting) { fallbackWaiting.clear() }
         track?.let { try { it.pause(); it.flush() } catch (_: Throwable) { } }
-        written = 0
         try { fallback?.stop() } catch (_: Throwable) { }
     }
 
@@ -158,15 +158,19 @@ class Mouth(private val ctx: Context) {
 
     /** The voice must not end up on the earpiece when no headphones are connected (Samsung VoIP default). */
     private fun checkRoute(t: AudioTrack) {
-        if (routeChecked) return
-        routeChecked = true
+        if (routeChecksLeft <= 0) return
+        routeChecksLeft--
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val type = t.routedDevice?.type
+            val type = t.routedDevice?.type ?: return // HAL may not have committed the route on slice 1; retry next slice.
             Log.i(TAG, "voice plays on device type $type (call route ${CallAudio.lastRoute})")
             if (VoicePolicy.needsSpeakerFix(type, CallAudio.headphones(am))) {
                 problem("voice was on the earpiece; moving it to the loudspeaker")
                 CallAudio.route(am)
+                // Keep one more check on a later slice to verify the route actually moved.
+                if (routeChecksLeft > 1) routeChecksLeft = 1
+            } else {
+                routeChecksLeft = 0
             }
         } catch (t2: Throwable) { Log.w(TAG, "route check", t2) }
     }
@@ -178,6 +182,12 @@ class Mouth(private val ctx: Context) {
             val l = lang
             try {
                 val t = ensureTrack(rate)
+                if (lastPlayedGen != g) {
+                    // Flush on playLoop's own thread so playbackHeadPosition and written always start at 0 together.
+                    try { t.pause(); t.flush() } catch (_: Throwable) { }
+                    written = 0L
+                    lastPlayedGen = g
+                }
                 val pcm = VoicePolicy.toPcm16(samples, VoicePolicy.speakerGain(samples))
                 if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
                 // Write in small slices so a barge-in stops within ~50 ms.
@@ -189,7 +199,7 @@ class Mouth(private val ctx: Context) {
                     if (w < 0) throw IllegalStateException("audio write error $w")
                     if (w == 0) break
                     off += w
-                    written += w
+                    if (g == gen) written += w
                     checkRoute(t)
                 }
                 if (g != gen) continue

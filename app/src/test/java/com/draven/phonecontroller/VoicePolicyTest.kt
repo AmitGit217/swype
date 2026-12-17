@@ -109,6 +109,38 @@ class VoicePolicyTest {
         assertEquals(0f, f[0], 0f); assertEquals(0.5f, f[1], 1e-4f); assertEquals(-1f, f[2], 0f); assertTrue(f[3] < 1f)
     }
 
+    @Test fun commHeadsetExcludesA2dpAndBleSpeakers() {
+        // Connected A2DP speaker (8) or BLE speaker (27) must NOT count as headphones for call audio.
+        assertFalse(VoicePolicy.hasCommHeadset(listOf(1, 2, 8)))
+        assertFalse(VoicePolicy.hasCommHeadset(listOf(1, 2, 27)))
+        assertFalse(VoicePolicy.isCommHeadset(8))
+        assertFalse(VoicePolicy.isCommHeadset(27))
+        // Real communication headsets DO count.
+        for (t in listOf(3, 4, 7, 22, 26)) {
+            assertTrue("expected comm headset for type $t", VoicePolicy.isCommHeadset(t))
+            assertTrue(VoicePolicy.hasCommHeadset(listOf(1, 2, t)))
+        }
+    }
+
+    @Test fun hardwareAecOnlyEnabledOnCallPath() {
+        assertTrue(VoicePolicy.useHardwareAec(VoicePolicy.SOURCE_VOICE_COMMUNICATION))
+        assertFalse(VoicePolicy.useHardwareAec(VoicePolicy.SOURCE_VOICE_RECOGNITION))
+    }
+
+    @Test fun echoGuardHoldsThroughEchoTailAfterClearing() {
+        assertTrue(VoicePolicy.effectiveEchoGuard(echoGuard = true, echoGuardClearedAtMs = 0L, nowMs = 1000L))
+        assertFalse(VoicePolicy.effectiveEchoGuard(echoGuard = false, echoGuardClearedAtMs = 0L, nowMs = 1000L))
+        // Inside 250 ms echo tail after clearing: still guarded.
+        assertTrue(VoicePolicy.effectiveEchoGuard(echoGuard = false, echoGuardClearedAtMs = 1000L, nowMs = 1000L))
+        assertTrue(VoicePolicy.effectiveEchoGuard(echoGuard = false, echoGuardClearedAtMs = 1000L, nowMs = 1249L))
+        // Once tail expires: guard drops.
+        assertFalse(VoicePolicy.effectiveEchoGuard(echoGuard = false, echoGuardClearedAtMs = 1000L, nowMs = 1250L))
+    }
+
+    @Test fun healthyResetWindowsIsAboutOneSecond() {
+        assertTrue(VoicePolicy.HEALTHY_RESET_WINDOWS * 32 in 900..1200)
+    }
+
     // ---------- 3. the icon on the right ----------
 
     private fun res(path: String): String {
