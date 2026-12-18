@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.util.AttributeSet
 import android.view.View
 import android.view.animation.LinearInterpolator
 
@@ -13,7 +14,11 @@ import android.view.animation.LinearInterpolator
  * The updater pill: warm white, #E8E3DC hairline, a #FF8A4C dot, a short label, and a drawn download arrow.
  * While downloading, a thin accent arc traces the hairline as progress (it sweeps gently when size is unknown).
  */
-class UpdatePillView(c: Context) : View(c) {
+class UpdatePillView @JvmOverloads constructor(
+    c: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : View(c, attrs, defStyleAttr) {
     private var ui = UpdateChecker.Ui()
     private val d = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFDFB.toInt() }
