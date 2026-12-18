@@ -238,8 +238,8 @@ class VoicePolicyTest {
         assertTrue(gradle.contains("\"en\" to \"en_US-libritts_r-medium\""))
         assertTrue(gradle.contains("\"es\" to \"es_ES-sharvard-medium\""))
         assertFalse(gradle.contains("en_US-amy-medium\")"))
-        assertTrue(gradle.contains("versionCode = 18"))
-        assertTrue(gradle.contains("versionName = \"0.3.15\""))
+        assertTrue(gradle.contains("versionCode = 19"))
+        assertTrue(gradle.contains("versionName = \"0.3.16\""))
     }
 
     @Test fun loudspeakerBargeInChecksPartialsFasterWithoutWeakeningEchoGuard() {
