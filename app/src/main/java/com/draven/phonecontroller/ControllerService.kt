@@ -2,6 +2,7 @@ package com.draven.phonecontroller
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.res.Configuration
 import org.json.JSONObject
@@ -261,6 +262,23 @@ class ControllerService : AccessibilityService() {
         "mini_profile" -> mini.profile(req.args)
         "cancel_job" -> mini.cancel(req.args)
         "claim" -> mini.claim(req.args)
+        "escalations" -> mini.escalations(req.args)
+        "say", "say_append" -> {
+            val text = req.args.optString("text", "").trim()
+            if (text.isBlank()) throw IllegalArgumentException("text is required")
+            val id = req.args.optString("escalation_id", "").trim()
+            val seq = req.args.optInt("seq", 0)
+            val done = req.args.optBoolean("done", req.tool == "say")
+            val lang = req.args.optString("lang", "").trim()
+            val delivered = CallSpeechBus.deliver(CallSpeechBus.Chunk(id, seq, text, done, lang))
+            StepLog.add("🗣 " + Prefs.botLabel(this).replaceFirstChar { it.uppercase() } + " spoke (" + delivered + "): " + text.take(50))
+            JSONObject()
+                .put("delivered", delivered)
+                .put("escalation_id", id)
+                .put("seq", seq)
+                .put("done", done)
+                .put("call_open", MiniCallActivity.open)
+        }
         "unwatch" -> { live.unwatch(); main.post { onRemoteState?.invoke() }; JSONObject().put("watching", false) }
         else -> throw IllegalArgumentException("unknown tool")
     }
@@ -329,7 +347,7 @@ class ControllerService : AccessibilityService() {
     }
 
     /** Work the mini agent kept for the full bot: push it now (the bot also sees it in the mini tool). */
-    fun pushForBot(job: Job) { if (this::live.isInitialized) live.urgent("for_bot", job.toJson().put("mini", mini.name())) }
+    fun pushForBot(job: Job) { if (this::live.isInitialized) live.urgent("for_bot", mini.escalationPayload(job)) }
     fun pushJobEvent(job: Job?) { if (job != null && this::live.isInitialized) live.urgent("job", job.toJson().put("mini", mini.name())) }
 
     /** The paired bot tells the phone its name (the default wake name). */
@@ -345,6 +363,13 @@ class ControllerService : AccessibilityService() {
     private fun wakeJson() = JSONObject().put("on", WakeWordService.running).put("state", WakeWordService.state)
         .put("name", Prefs.wakeName(this)).put("bot_name", Prefs.botName(this))
         .put("user_override", Prefs.wakeNameOverride(this)).put("mode", WakeWordService.mode).put("chat_app", Prefs.chatApp(this)).put("call", Prefs.wakeCall(this))
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            LocalModel.onLowMemory(this)
+        }
+    }
 
     private fun waitingForUser() = isBusy() && this::overlay.isInitialized && overlay.asking
 

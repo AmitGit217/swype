@@ -63,8 +63,23 @@ object ModelPacks {
     /** Required first-run packs. */
     val ALL = listOf(VOICE, QWEN)
 
+    /**
+     * Optional smarter local brain: Qwen3-4B (mixed INT4, Apache-2.0, 2.27 GB).
+     * Opt-in only (excluded from [ALL]); protected by [BrainPicker] RAM guard + 1.7B fallback.
+     */
+    val QWEN4B = Pack(
+        id = "qwen4b",
+        label = "Smart Brain (Qwen3-4B)",
+        url = "https://huggingface.co/litert-community/Qwen3-4B/resolve/main/qwen3_4b_mixed_int4.litertlm",
+        fileName = "qwen3_4b_mixed_int4.litertlm",
+        bytes = 2_272_935_936L,
+        sha256 = "4877b236f09c0b519958612afeb3c6fc6575c7ce56080d0d3a5406150e0ff9ce",
+        stampName = "qwen3-4b-v1.ok",
+        isZip = false,
+    )
+
     /** Optional upgrade packs downloaded in the background without ever blocking calls. */
-    val OPTIONAL = listOf(KOKORO)
+    val OPTIONAL = listOf(KOKORO, QWEN4B)
 
     val VOICE_REQUIRED_FILES = listOf(
         "vad/silero_vad.onnx",
@@ -87,5 +102,6 @@ object ModelPacks {
     fun voiceDir(filesDir: File) = File(modelsDir(filesDir), "voice")
     fun kokoroDir(filesDir: File) = File(modelsDir(filesDir), "kokoro")
     fun qwenFile(filesDir: File) = File(modelsDir(filesDir), QWEN.fileName)
+    fun qwen4bFile(filesDir: File) = File(modelsDir(filesDir), QWEN4B.fileName)
     fun stampFile(filesDir: File, pack: Pack) = File(modelsDir(filesDir), pack.stampName)
 }

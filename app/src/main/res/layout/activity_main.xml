@@ -228,6 +228,11 @@
         <TextView android:id="@+id/wakeLine" style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Off" />
         <Switch android:id="@+id/wakeCallSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="8dp" android:text="Open call on wake" />
 
+        <Switch android:id="@+id/hdVoiceSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="8dp" android:text="HD Voice (Kokoro)" />
+        <TextView android:id="@+id/hdVoiceLine" style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Neural voice · 313 MB" />
+        <Switch android:id="@+id/bigBrainSwitch" style="@style/ToggleRow" android:layout_width="match_parent" android:layout_height="48dp" android:layout_marginTop="8dp" android:text="Smart Brain (Qwen3-4B)" />
+        <TextView android:id="@+id/bigBrainLine" style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Optional · 2.27 GB · 8 GB+ RAM" />
+
         <TextView style="@style/T.Label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="14dp" android:text="WAKE NAME" />
         <EditText android:id="@+id/wakeNameField" style="@style/Field" android:hint="Your AI's name" android:inputType="textPersonName|textCapWords" />
         <Button android:id="@+id/save" style="@style/Btn.Primary" android:layout_width="match_parent" android:layout_marginTop="12dp" android:text="Save" />

@@ -91,7 +91,7 @@ object VoiceModels {
         return ModelPacks.KOKORO_REQUIRED_FILES.all { File(dir, it).let { f -> f.isFile && f.length() > 0 } }
     }
 
-    fun kokoroReady(c: Context): Boolean = hasKokoroFiles(c.filesDir)
+    fun kokoroReady(c: Context): Boolean = Prefs.hdVoiceEnabled(c) && hasKokoroFiles(c.filesDir)
 
     /** Resolves APK assets (bundled build) first, then downloaded files in filesDir/models/voice/. */
     fun resolveSource(c: Context): Source? = when {
@@ -204,7 +204,7 @@ object VoiceModels {
     fun kokoroVoice(c: Context, lang: String): OfflineTts? = synchronized(kokoroLock) {
         val l = if (lang == "es") "es" else "en"
         kokoroTts[l]?.let { return it }
-        if (!hasKokoroFiles(c.filesDir)) return null
+        if (!Prefs.hdVoiceEnabled(c) || !hasKokoroFiles(c.filesDir)) return null
         try {
             val dir = ModelPacks.kokoroDir(c.filesDir)
             val data = espeakDir(c) ?: return null

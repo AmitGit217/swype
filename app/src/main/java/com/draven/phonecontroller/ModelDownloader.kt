@@ -146,7 +146,7 @@ class ModelPackEngine(
 
         val reqBuilder = Request.Builder()
             .url(pack.url)
-            .header("User-Agent", "Swype-Android/0.3.22")
+            .header("User-Agent", "Swype-Android/0.3.23")
         if (existing > 0L) {
             reqBuilder.header("Range", "bytes=$existing-")
         }
@@ -157,6 +157,9 @@ class ModelPackEngine(
                 if (part.length() == pack.bytes) return
                 part.delete()
                 throw IOException("range rejected (416)")
+            }
+            if (code == 404) {
+                throw IOException("model unavailable (404)")
             }
             if (code != 200 && code != 206) {
                 throw IOException("HTTP $code")
@@ -322,8 +325,17 @@ object ModelDownloader {
     @Volatile var kokoroError: String = ""
         private set
 
+    @Volatile var qwen4bState: State = State.IDLE
+        private set
+    @Volatile var qwen4bPercent: Int = 0
+        private set
+    @Volatile var qwen4bError: String = ""
+        private set
+    @Volatile private var qwen4bCancelRequested = false
+
     private val lock = Any()
     private val kokoroLock = Any()
+    private val qwen4bLock = Any()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private var lastNotifyMs = 0L
 
@@ -337,8 +349,9 @@ object ModelDownloader {
     fun statusLine(): String = when (state) {
         State.DOWNLOADING -> "Setting up ${activeLabel.ifBlank { "models" }} (once)… $percent%"
         State.ERROR -> "Model setup paused · Tap to retry"
-        else -> when (kokoroState) {
-            State.DOWNLOADING -> "Upgrading to HD voice… $kokoroPercent%"
+        else -> when {
+            kokoroState == State.DOWNLOADING -> "Upgrading to HD voice… $kokoroPercent%"
+            qwen4bState == State.DOWNLOADING -> "Downloading Smart Brain… $qwen4bPercent%"
             else -> ""
         }
     }
@@ -350,7 +363,7 @@ object ModelDownloader {
                 state = State.READY; percent = 100; error = ""; activeLabel = ""
                 notifyListeners(force = true)
             }
-            ensureKokoro(app)
+            if (Prefs.hdVoiceEnabled(app)) ensureKokoro(app)
             return
         }
         synchronized(lock) {
@@ -396,7 +409,7 @@ object ModelDownloader {
                 error = ""
                 activeLabel = ""
                 notifyListeners(force = true)
-                ensureKokoro(app)
+                if (Prefs.hdVoiceEnabled(app)) ensureKokoro(app)
             } catch (t: Throwable) {
                 state = State.ERROR
                 error = (t.message ?: t.javaClass.simpleName).take(80)
@@ -445,6 +458,60 @@ object ModelDownloader {
                 notifyListeners(force = true)
             }
         }, "swype-kokoro-download").apply { priority = Thread.MIN_PRIORITY }.start()
+    }
+
+    /**
+     * Opt-in background download for Qwen3-4B (mixed INT4, 2.27 GB).
+     * Never blocks Talk or required packs; requires >= 2.7 GB free space.
+     */
+    fun ensureQwen4b(c: Context) {
+        val app = c.applicationContext
+        if (LocalModel.is4bAvailable(app)) {
+            if (qwen4bState != State.READY) {
+                qwen4bState = State.READY; qwen4bPercent = 100; qwen4bError = ""
+                notifyListeners(force = true)
+            }
+            return
+        }
+        synchronized(qwen4bLock) {
+            if (qwen4bState == State.DOWNLOADING) return
+            qwen4bCancelRequested = false
+            qwen4bState = State.DOWNLOADING
+            qwen4bPercent = 0
+            qwen4bError = ""
+        }
+        notifyListeners(force = true)
+        Thread({
+            val engine = ModelPackEngine(app.filesDir, freeSpaceHeadroomBytes = 430_000_000L)
+            try {
+                engine.ensurePack(ModelPacks.QWEN4B, object : ModelPackEngine.Progress {
+                    override fun onProgress(pack: ModelPacks.Pack, downloadedBytes: Long, totalBytes: Long, pct: Int) {
+                        if (qwen4bCancelRequested) throw IOException("cancelled")
+                        qwen4bPercent = pct
+                        notifyListeners(force = false)
+                    }
+                })
+                qwen4bState = State.READY
+                qwen4bPercent = 100
+                qwen4bError = ""
+                notifyListeners(force = true)
+                if (Prefs.bigBrainEnabled(app)) LocalModel.switchBrain(app)
+            } catch (t: Throwable) {
+                if (qwen4bCancelRequested) {
+                    qwen4bState = State.IDLE
+                    qwen4bPercent = 0
+                    qwen4bError = ""
+                } else {
+                    qwen4bState = State.ERROR
+                    qwen4bError = (t.message ?: t.javaClass.simpleName).take(80)
+                }
+                notifyListeners(force = true)
+            }
+        }, "swype-qwen4b-download").apply { priority = Thread.MIN_PRIORITY }.start()
+    }
+
+    fun cancelQwen4b() {
+        qwen4bCancelRequested = true
     }
 
     fun retry(c: Context) {

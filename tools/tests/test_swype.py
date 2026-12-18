@@ -801,3 +801,54 @@ class ZeroSetupMcp(unittest.TestCase):
         finally:
             phone.kill()
             srv.shutdown()
+
+    def test_mcp_for_bot_escalation_claim_and_say(self):
+        srv = fake_relay.start()
+        relay = "http://127.0.0.1:%d" % srv.server_address[1]
+        tmp_home = tempfile.TemporaryDirectory()
+        seeded = [{"id": "esc-live-1", "task": "Draft my Sevilla trip", "source": "call", "status": "for_bot"}]
+        env = dict(os.environ, HOME=tmp_home.name, SWYPE_PAIR_CODE=CODE, SWYPE_RELAY=relay,
+                   SWYPE_SIM_FOR_BOT=json.dumps(seeded),
+                   SWYPE_SESSION_SOCK=os.path.join(tempfile.gettempdir(), "swype-live-%d.sock" % os.getpid()))
+        env.pop("SWYPE_BOT_NAME", None)
+        phone = subprocess.Popen([sys.executable, TOOL, "sim-phone", "--seconds", "20"], env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            phone.stdout.readline()
+            time.sleep(0.3)
+            msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "draven-agent"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "swype_escalations", "arguments": {"claim": True, "include_screen": False}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "swype_escalations", "arguments": {"claim": False, "include_screen": False}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "swype_say", "arguments": {"text": "First chunk", "escalation_id": "esc-live-1", "seq": 0, "append": True, "done": False, "lang": "en"}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "swype_say", "arguments": {"text": "Final chunk", "escalation_id": "esc-live-1", "seq": 1, "append": True, "done": True, "lang": "en"}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "swype_say", "arguments": {"text": "   "}}},
+            ]
+            p = subprocess.run([sys.executable, TOOL, "mcp", "--no-tunnel"],
+                               input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, p.returncode, p.stderr)
+            out = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+            esc1 = json.loads(out[1]["result"]["content"][0]["text"])
+            self.assertEqual(1, esc1["count"])
+            self.assertEqual(1, esc1["claimed"])
+            self.assertEqual("swype_say", esc1["answer_with"])
+            self.assertEqual("esc-live-1", esc1["escalations"][0]["escalation_id"])
+
+            esc2 = json.loads(out[2]["result"]["content"][0]["text"])
+            self.assertEqual(0, esc2["count"])
+
+            say0 = json.loads(out[3]["result"]["content"][0]["text"])
+            self.assertEqual("spoken", say0["delivered"])
+            self.assertEqual(0, say0["seq"])
+            self.assertFalse(say0["done"])
+
+            say1 = json.loads(out[4]["result"]["content"][0]["text"])
+            self.assertEqual("spoken", say1["delivered"])
+            self.assertEqual(1, say1["seq"])
+            self.assertTrue(say1["done"])
+
+            self.assertTrue(out[5]["result"]["isError"])
+        finally:
+            phone.kill()
+            srv.shutdown()

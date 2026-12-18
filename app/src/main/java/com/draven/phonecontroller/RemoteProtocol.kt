@@ -16,7 +16,7 @@ import org.json.JSONObject
  */
 object RemoteProtocol {
     val TOOLS = listOf("ping", "observe", "run_task", "task_status", "stop_task", "act", "watch", "unwatch", "set_wake_name",
-        "handoff", "teach", "forget", "mini", "cancel_job", "claim")
+        "handoff", "teach", "forget", "mini", "mini_profile", "cancel_job", "claim", "escalations", "say", "say_append")
     /** Tools that may wait for the user's Confirm; they run off the listener thread. */
     val SLOW_TOOLS = setOf("act", "run_task")
     /** Returned by [parse] for messages that are not commands at all (e.g. our own events echoed back). */

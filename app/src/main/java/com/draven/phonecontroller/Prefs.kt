@@ -149,6 +149,20 @@ object Prefs {
     fun setHostToken(c: Context, t: String) = p(c).edit().putString("hostToken", t).putLong("hostSince", if (t.isEmpty()) 0L else System.currentTimeMillis() / 1000 - 5).apply()
 
     /** Battery dialog is asked automatically once, right after the controller is turned on. */
+    /** Optional HD neural voice (Kokoro fp32). On by default when downloaded; toggle off to use Piper. */
+    fun hdVoiceEnabled(c: Context) = p(c).getBoolean("hdVoiceEnabled", true)
+    fun setHdVoiceEnabled(c: Context, v: Boolean) = p(c).edit().putBoolean("hdVoiceEnabled", v).apply()
+
+    /** Optional Smart Brain (Qwen3-4B INT4) opt-in + RAM/OOM circuit breaker. */
+    fun bigBrainEnabled(c: Context) = p(c).getBoolean("bigBrainEnabled", false)
+    fun setBigBrainEnabled(c: Context, v: Boolean) = p(c).edit().putBoolean("bigBrainEnabled", v).apply()
+    fun bigBrainFailures(c: Context) = p(c).getInt("bigBrainFailures", 0)
+    fun setBigBrainFailures(c: Context, n: Int) = p(c).edit().putInt("bigBrainFailures", n).apply()
+    fun bigBrainBlockedUntil(c: Context) = p(c).getLong("bigBrainBlockedUntil", 0L)
+    fun setBigBrainBlockedUntil(c: Context, ts: Long) = p(c).edit().putLong("bigBrainBlockedUntil", ts).apply()
+    fun bigBrainLoading(c: Context) = p(c).getBoolean("bigBrainLoading", false)
+    fun setBigBrainLoading(c: Context, v: Boolean) = p(c).edit().putBoolean("bigBrainLoading", v).apply()
+
     fun batteryAsked(c: Context) = p(c).getBoolean("batteryAsked", false)
     fun setBatteryAsked(c: Context, v: Boolean) = p(c).edit().putBoolean("batteryAsked", v).apply()
 

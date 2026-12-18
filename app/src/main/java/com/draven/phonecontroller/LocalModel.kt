@@ -39,6 +39,10 @@ object LocalModel {
         private set
     @Volatile var loadError = ""
         private set
+    @Volatile var activeBrain: Brain = Brain.QWEN_1_7B
+        private set
+    @Volatile var fallbackReason: String = ""
+        private set
 
     private var engine: Engine? = null
     private val lock = Any()
@@ -73,10 +77,14 @@ object LocalModel {
     /** Ready on disk or bundled in the APK. */
     fun isAvailable(c: Context): Boolean = isExtracted(c) || hasBundledAsset(c)
 
+    /** Optional Qwen3-4B (INT4) is downloaded and complete in files/models. */
+    fun is4bAvailable(c: Context): Boolean =
+        ModelPacks.qwen4bFile(c.filesDir).let { it.isFile && it.length() == ModelPacks.QWEN4B.bytes }
+
     fun isReady(): Boolean = engine?.isInitialized() == true
 
     fun status(c: Context): String = when {
-        isReady() -> NAME + " · ready, offline"
+        isReady() -> activeBrain.label + (if (fallbackReason.isNotBlank()) " (" + fallbackReason + ")" else " · ready, offline")
         preparing -> "Preparing " + NAME + " " + (copied * 100 / BYTES) + "%"
         loading -> "Loading " + NAME + "…"
         loadError.isNotBlank() -> NAME + " · " + loadError
@@ -121,37 +129,121 @@ object LocalModel {
         } finally { preparing = false }
     }
 
-    /** Loads the engine once (seconds), copying the bundled model out first if needed. GPU first, CPU if the GPU can't. */
+    private fun initEngine(path: String, cache: String): Engine? {
+        for (backend in listOf<Backend>(Backend.GPU(), Backend.CPU())) {
+            val f = llmWorker.submit<Engine> {
+                val e = Engine(EngineConfig(modelPath = path, backend = backend, maxNumTokens = 2048, cacheDir = cache))
+                e.initialize()
+                e
+            }
+            try {
+                val e = f.get(COLD_LOAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                loadError = ""
+                return e
+            } catch (_: TimeoutException) {
+                f.cancel(true)
+                loadError = "model load timed out"
+            } catch (t: Throwable) {
+                f.cancel(true)
+                val cause = t.cause ?: t
+                loadError = (cause.message ?: cause.javaClass.simpleName).take(80)
+            }
+        }
+        return null
+    }
+
+    private fun closeEngineLocked() {
+        resetSession()
+        try { engine?.close() } catch (_: Throwable) { }
+        engine = null
+    }
+
+    /** Loads the engine once (seconds), choosing Qwen3-4B when opted-in and RAM permits, else Qwen3-1.7B. */
     fun load(c: Context): Boolean {
         synchronized(lock) {
             if (isReady()) return true
-            if (!ensureExtracted(c)) return false
+            val app = c.applicationContext
+            // Native OOM crash detector: if the previous process died while initializing 4B, trip circuit breaker.
+            if (Prefs.bigBrainLoading(app)) {
+                val fails = Prefs.bigBrainFailures(app) + 1
+                Prefs.setBigBrainFailures(app, fails)
+                if (fails >= BrainPicker.MAX_FAILURES) {
+                    Prefs.setBigBrainBlockedUntil(app, System.currentTimeMillis() + BrainPicker.BLOCK_DURATION_MS)
+                }
+                Prefs.setBigBrainLoading(app, false)
+            }
+            val pick = BrainPicker.pick(
+                optIn = Prefs.bigBrainEnabled(app),
+                fourBReady = is4bAvailable(app),
+                mem = BrainPicker.readMemInfo(app),
+                failures = Prefs.bigBrainFailures(app),
+                blockedUntil = Prefs.bigBrainBlockedUntil(app),
+            )
             loading = true
             try {
-                val path = file(c).absolutePath
-                val cache = File(c.cacheDir, "litertlm").apply { mkdirs() }.absolutePath
-                for (backend in listOf<Backend>(Backend.GPU(), Backend.CPU())) {
-                    val f = llmWorker.submit<Engine> {
-                        val e = Engine(EngineConfig(modelPath = path, backend = backend, maxNumTokens = 2048, cacheDir = cache))
-                        e.initialize()
-                        e
-                    }
-                    try {
-                        engine = f.get(COLD_LOAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                        loadError = ""
+                val cache = File(app.cacheDir, "litertlm").apply { mkdirs() }.absolutePath
+                if (pick.brain == Brain.QWEN_4B) {
+                    closeEngineLocked()
+                    Prefs.setBigBrainLoading(app, true)
+                    val fourB = initEngine(ModelPacks.qwen4bFile(app.filesDir).absolutePath, cache)
+                    Prefs.setBigBrainLoading(app, false)
+                    if (fourB != null) {
+                        engine = fourB
+                        activeBrain = Brain.QWEN_4B
+                        fallbackReason = ""
+                        Prefs.setBigBrainFailures(app, 0)
                         return true
-                    } catch (t: TimeoutException) {
-                        f.cancel(true)
-                        loadError = "model load timed out"
-                    } catch (t: Throwable) {
-                        f.cancel(true)
-                        val cause = t.cause ?: t
-                        loadError = (cause.message ?: cause.javaClass.simpleName).take(80)
                     }
+                    // Circuit breaker on failure -> seamless fallback to 1.7B
+                    val fails = Prefs.bigBrainFailures(app) + 1
+                    Prefs.setBigBrainFailures(app, fails)
+                    if (fails >= BrainPicker.MAX_FAILURES) {
+                        Prefs.setBigBrainBlockedUntil(app, System.currentTimeMillis() + BrainPicker.BLOCK_DURATION_MS)
+                    }
+                    fallbackReason = "4B fallback: " + loadError.ifBlank { "low RAM" }
+                } else {
+                    fallbackReason = if (Prefs.bigBrainEnabled(app) && pick.reason != "default") pick.reason else ""
                 }
-                return false
+
+                if (!ensureExtracted(app)) return false
+                closeEngineLocked()
+                val base = initEngine(file(app).absolutePath, cache) ?: return false
+                engine = base
+                activeBrain = Brain.QWEN_1_7B
+                return true
             } finally { loading = false }
         }
+    }
+
+    /** Closes the active engine and reloads with the user's updated brain preference (runs off main thread). */
+    fun switchBrain(c: Context) {
+        val app = c.applicationContext
+        Thread({
+            synchronized(lock) { closeEngineLocked() }
+            load(app)
+        }, "local-model-switch").apply { isDaemon = true }.start()
+    }
+
+    /** Runtime memory-pressure guard: drop Qwen3-4B back to 1.7B if Android reports low memory. */
+    fun onLowMemory(c: Context) {
+        if (activeBrain != Brain.QWEN_4B) return
+        val app = c.applicationContext
+        fallbackReason = "low RAM · using 1.7B"
+        Thread({
+            synchronized(lock) {
+                if (activeBrain != Brain.QWEN_4B) return@synchronized
+                closeEngineLocked()
+            }
+            if (ensureExtracted(app)) {
+                synchronized(lock) {
+                    if (engine == null) {
+                        val cache = File(app.cacheDir, "litertlm").apply { mkdirs() }.absolutePath
+                        engine = initEngine(file(app).absolutePath, cache)
+                        activeBrain = Brain.QWEN_1_7B
+                    }
+                }
+            }
+        }, "local-model-trim").apply { isDaemon = true }.start()
     }
 
     /**

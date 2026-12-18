@@ -76,6 +76,13 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     private var ended = false
     private var listening = false
     private var busyTurn = false
+    private var pendingEscalationId: String? = null
+    private var pendingEscalationTask: String = ""
+    private var pendingEscalationLang: String = "en"
+    private var remoteSpoke: Boolean = false
+    private val remoteFullText = StringBuilder()
+    private var escalationTimeoutTask: Runnable? = null
+    private var escalationIdleTask: Runnable? = null
     private var turn = 0
     private var afterSpeak: (() -> Unit)? = null
     private var pendingFirst: String? = null
@@ -131,7 +138,12 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC)
         else setupEars()
-        main.post { greet() }
+        ControllerService.instance?.mini?.callContext = { talkLang() to talk.history().takeLast(EscalationContext.MAX_TURNS) }
+        CallSpeechBus.sink = { chunk -> main.post { onBotSpeech(chunk) } }
+        main.post {
+            val queued = CallSpeechBus.drainPending()
+            if (queued != null && pendingFirst == null) onBotSpeech(queued) else greet()
+        }
     }
 
     private fun greet() {
@@ -394,7 +406,11 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     private fun resetActiveTurnToListening(countAsRecovery: Boolean) {
         turn++
         main.removeCallbacks(partialCommit)
+        cancelPendingEscalation()
         busyTurn = false
+        cancelPendingEscalation()
+        CallSpeechBus.sink = null
+        ControllerService.instance?.mini?.callContext = null
         LocalModel.cancelActiveTurn()
         if (callTaskRunning()) ControllerService.instance?.stopTask()
         callTask = -1
@@ -438,6 +454,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     /** You started talking: cut the voice at once and keep listening. */
     private fun bargeIn() {
         if (speakingText.isEmpty()) return
+        cancelPendingEscalation()
         val left = mouth.stop()
         held = Triple(left, speakingLang, afterSpeak)
         speakingText = ""
@@ -712,6 +729,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     private fun handle(raw: String, heard: Boolean = false) {
         if (ended) return
         turn++
+        cancelPendingEscalation()
         stopListening()
         held = null
         if (speakingText.isNotEmpty()) { mouth.stop(); speakingText = ""; afterSpeak = null }
@@ -820,6 +838,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
 
     /** "Stop" heard (even mid-sentence): stops the actions and the voice at once, then listens again. */
     private fun interruptNow() {
+        cancelPendingEscalation()
         main.removeCallbacks(partialCommit)
         ControllerService.instance?.stopTask()
         mouth.stop()
@@ -910,10 +929,106 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         speak(if (es) "No pude hacer eso." else "I couldn't do that.") { listen() }
     }
 
-    /** Big work: kept for the connected AI (sent at once when it is connected). */
+    /** Cancels any active Draven escalation timers and drops late chunks for that id. */
+    private fun cancelPendingEscalation() {
+        escalationTimeoutTask?.let { main.removeCallbacks(it) }
+        escalationTimeoutTask = null
+        escalationIdleTask?.let { main.removeCallbacks(it) }
+        escalationIdleTask = null
+        pendingEscalationId?.let { CallSpeechBus.cancel(it) }
+        pendingEscalationId = null
+        pendingEscalationTask = ""
+        remoteSpoke = false
+        remoteFullText.setLength(0)
+    }
+
+    /** Big work: kept for the connected AI (sent at once with live context) and awaits Draven's voice reply. */
     private fun sendBig(task: String, lang: String) {
-        ControllerService.instance?.mini?.askOnPhone(task, "call")
-        speak(MiniCall.reply("for_bot", "", bot(), aiConnected(), lang), lang) { listen() }
+        val svc = ControllerService.instance
+        val (_, jobId) = svc?.mini?.askOnPhoneWithId(task, "call") ?: ("for_bot" to null)
+        val connected = aiConnected()
+        if (jobId != null && connected) {
+            cancelPendingEscalation()
+            pendingEscalationId = jobId
+            pendingEscalationTask = task
+            pendingEscalationLang = lang
+            remoteSpoke = false
+            remoteFullText.setLength(0)
+            CallSpeechBus.beginEscalation(jobId)
+            val myId = jobId
+            val timer = Runnable {
+                if (ended || pendingEscalationId != myId || remoteSpoke) return@Runnable
+                cancelPendingEscalation()
+                val es = lang == "es"
+                if (LocalModel.isReady()) {
+                    askModel(task, MiniTalk.Out(MiniTalk.Kind.MODEL, lang = lang, intent = "escalation_fallback"))
+                } else {
+                    val msg = if (es)
+                        "Draven aún no ha contestado. Si quieres, dime qué abrir o buscar en el teléfono."
+                    else
+                        "Draven hasn't answered yet. Ask me to open or search something on the phone."
+                    speak(msg, lang) { listen() }
+                }
+            }
+            escalationTimeoutTask = timer
+            main.postDelayed(timer, EscalationContext.DEFAULT_REPLY_TIMEOUT_MS.toLong())
+        }
+        speak(MiniCall.reply("for_bot", "", bot(), connected, lang), lang) { listen() }
+    }
+
+    /** Live speech pushed back by the paired full AI (Draven) via say / say_append. */
+    private fun onBotSpeech(c: CallSpeechBus.Chunk) {
+        if (ended) return
+        val expected = pendingEscalationId
+        if (expected != null && c.escalationId.isNotBlank() && c.escalationId != expected) return
+        escalationTimeoutTask?.let { main.removeCallbacks(it) }
+        escalationTimeoutTask = null
+        escalationIdleTask?.let { main.removeCallbacks(it) }
+        escalationIdleTask = null
+
+        val cleaned = LocalModel.clean(c.text)
+        if (cleaned.isBlank()) {
+            if (c.done) {
+                pendingEscalationId = null
+                remoteSpoke = false
+                if (speakingText.isEmpty()) listen()
+            }
+            return
+        }
+        val lang = c.lang.ifBlank { pendingEscalationLang.ifBlank { talkLang() } }
+        if (remoteFullText.isNotEmpty()) remoteFullText.append(' ')
+        remoteFullText.append(cleaned)
+        watchdog.noteProgress(System.currentTimeMillis())
+
+        if (!remoteSpoke) {
+            remoteSpoke = true
+            busyTurn = false
+            speak(cleaned, lang) {
+                if (c.done || pendingEscalationId == null) listen()
+            }
+        } else {
+            sayMore(cleaned, lang)
+        }
+
+        if (c.done) {
+            talk.noteReply(remoteFullText.toString())
+            pendingEscalationId = null
+            pendingEscalationTask = ""
+            remoteSpoke = false
+            remoteFullText.setLength(0)
+        } else {
+            val idAtChunk = pendingEscalationId
+            val idle = Runnable {
+                if (ended || pendingEscalationId != idAtChunk) return@Runnable
+                if (remoteFullText.isNotEmpty()) talk.noteReply(remoteFullText.toString())
+                pendingEscalationId = null
+                remoteSpoke = false
+                remoteFullText.setLength(0)
+                if (speakingText.isEmpty()) listen()
+            }
+            escalationIdleTask = idle
+            main.postDelayed(idle, 15_000L)
+        }
     }
 
     /**

@@ -117,6 +117,32 @@ data class PhoneMemoryState(
         .put("active_shortcuts", shortcuts.count { it.isActive() })
         .put("phrases", phrases.size)
 
+    /** Compact personal facts for Draven escalations (already scrubbed by MiniLearn.safe). */
+    fun factsJson(maxItems: Int = 8): JSONObject {
+        val cap = maxItems.coerceIn(1, 20)
+        return JSONObject()
+            .put("apps", JSONArray(apps.sortedByDescending { it.count }.take(cap).map { it.name }))
+            .put(
+                "contacts",
+                JSONArray(
+                    contacts.sortedByDescending { it.count }.take(cap).map { c ->
+                        JSONObject().put("alias", c.alias).put("name", c.name).apply {
+                            if (c.app.isNotBlank()) put("app", c.app)
+                        }
+                    },
+                ),
+            )
+            .put(
+                "shortcuts",
+                JSONArray(
+                    shortcuts.filter { it.isActive() }.sortedByDescending { it.hits }.take(cap).map { s ->
+                        JSONObject().put("trigger", s.trigger).put("script", s.script.take(120))
+                    },
+                ),
+            )
+            .put("phrases", JSONArray(phrases.sortedByDescending { it.count }.take(cap).map { it.text }))
+    }
+
     companion object {
         val EMPTY = PhoneMemoryState()
 

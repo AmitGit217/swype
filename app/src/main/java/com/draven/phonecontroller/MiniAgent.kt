@@ -16,6 +16,8 @@ class MiniAgent(private val svc: ControllerService) {
     private val lock = Any()
     @Volatile private var currentJob: String? = null
     @Volatile var onChange: (() -> Unit)? = null
+    /** Optional callback from MiniCallActivity returning (lang, recentTurns) for Draven escalations. */
+    @Volatile var callContext: (() -> Pair<String, List<String>>)? = null
     private val tick = object : Runnable {
         override fun run() { try { step() } catch (_: Exception) { }; main.postDelayed(this, 5000) }
     }
@@ -200,12 +202,15 @@ class MiniAgent(private val svc: ControllerService) {
         return askOnPhone(task, source)
     }
 
-    fun askOnPhone(task: String, source: String): String {
+    fun askOnPhone(task: String, source: String): String = askOnPhoneWithId(task, source).first
+
+    /** Same as [askOnPhone], also returning the escalation job id when kept for the full bot. */
+    fun askOnPhoneWithId(task: String, source: String): Pair<String, String?> {
         val plan = planOffline(task)
         if (plan is MiniPlan.Run) {
             if (plan.via.startsWith("skill:")) StepLog.add("🧠 " + name() + " · skill \"" + plan.via.removePrefix("skill:") + "\"")
             else if (plan.via.startsWith("shortcut:")) StepLog.add("⚡ " + name() + " · shortcut \"" + plan.via.removePrefix("shortcut:") + "\"")
-            return if (svc.runTask(plan.script, source)) "running" else "busy"
+            return (if (svc.runTask(plan.script, source)) "running" else "busy") to null
         }
         rememberForLearning(task)
         val job = Job(newId(), task, source, Job.FOR_BOT, "", System.currentTimeMillis(), 0, 0)
@@ -213,7 +218,49 @@ class MiniAgent(private val svc: ControllerService) {
         val online = ControllerService.remoteState == "connected"
         StepLog.add("📤 " + name() + " kept this for " + Prefs.botLabel(svc) + (if (online) "" else " (offline; sent when it connects)") + ": " + task.take(60))
         svc.pushForBot(job)
-        return "for_bot"
+        return "for_bot" to job.id
+    }
+
+    /** Builds a rich, compact escalation payload with live app, screen, call turns, and PhoneMemory facts. */
+    fun escalationPayload(job: Job): JSONObject {
+        val pa = PhoneActions(svc)
+        val app = try { pa.foregroundApp() } catch (_: Throwable) { "" }
+        val appLabel = try { pa.foregroundAppLabel() } catch (_: Throwable) { "" }
+        val screenLines = try {
+            val els = pa.snapshot()
+            pa.describeForModel(els).lines().filter { it.isNotBlank() }
+        } catch (_: Throwable) { emptyList() }
+        val (lang, turns) = try { callContext?.invoke() ?: ("en" to emptyList()) } catch (_: Throwable) { "en" to emptyList() }
+        return EscalationContext.build(
+            id = job.id,
+            task = job.task,
+            source = job.source,
+            lang = lang,
+            miniName = name(),
+            app = app,
+            appLabel = appLabel,
+            screenLines = screenLines,
+            turns = turns,
+            memory = memory(),
+            created = job.created,
+        )
+    }
+
+    /** Returns pending escalations with rich context and optionally claims them. */
+    fun escalations(args: JSONObject): JSONObject {
+        val pending = pendingForBot()
+        val items = JSONArray(pending.map { escalationPayload(it) })
+        var claimed = 0
+        if (args.optBoolean("claim", false) && pending.isNotEmpty()) {
+            val ids = JSONArray(pending.map { it.id })
+            claimed = claim(JSONObject().put("ids", ids)).optInt("claimed", 0)
+        }
+        return JSONObject()
+            .put("count", pending.size)
+            .put("escalations", items)
+            .put("for_bot", items)
+            .put("claimed", claimed)
+            .put("answer_with", "swype_say")
     }
 
     /**

@@ -53,6 +53,10 @@ class MainActivity : Activity() {
     private lateinit var wakeNameField: EditText
     private lateinit var remoteSwitch: Switch
     private lateinit var remoteLine: TextView
+    private lateinit var hdVoiceSwitch: Switch
+    private lateinit var hdVoiceLine: TextView
+    private lateinit var bigBrainSwitch: Switch
+    private lateinit var bigBrainLine: TextView
     private lateinit var task: EditText
     private lateinit var log: TextView
     private val logListener: () -> Unit = { refreshLog(); refreshStatus() }
@@ -94,6 +98,10 @@ class MainActivity : Activity() {
         log = findViewById(R.id.log)
         remoteSwitch = findViewById(R.id.remoteSwitch)
         remoteLine = findViewById(R.id.remoteLine)
+        hdVoiceSwitch = findViewById(R.id.hdVoiceSwitch)
+        hdVoiceLine = findViewById(R.id.hdVoiceLine)
+        bigBrainSwitch = findViewById(R.id.bigBrainSwitch)
+        bigBrainLine = findViewById(R.id.bigBrainLine)
         wakeSwitch = findViewById(R.id.wakeSwitch)
         wakeLine = findViewById(R.id.wakeLine)
         wakeNameField = findViewById(R.id.wakeNameField)
@@ -141,6 +149,29 @@ class MainActivity : Activity() {
         }
         remoteSwitch.isChecked = Prefs.remote(this)
         remoteSwitch.setOnCheckedChangeListener { _, on -> setRemote(on) }
+        hdVoiceSwitch.isChecked = Prefs.hdVoiceEnabled(this)
+        hdVoiceSwitch.setOnCheckedChangeListener { _, on ->
+            Prefs.setHdVoiceEnabled(this, on)
+            if (on && !VoiceModels.hasKokoroFiles(filesDir)) {
+                ModelDownloader.ensureKokoro(this)
+            }
+            refreshModelPicker()
+        }
+        bigBrainSwitch.isChecked = Prefs.bigBrainEnabled(this)
+        bigBrainSwitch.setOnCheckedChangeListener { _, on ->
+            Prefs.setBigBrainEnabled(this, on)
+            if (on) {
+                if (LocalModel.is4bAvailable(this)) {
+                    LocalModel.switchBrain(this)
+                } else {
+                    ModelDownloader.ensureQwen4b(this)
+                }
+            } else {
+                ModelDownloader.cancelQwen4b()
+                if (LocalModel.activeBrain == Brain.QWEN_4B) LocalModel.switchBrain(this)
+            }
+            refreshModelPicker()
+        }
         wakeNameField.setText(Prefs.wakeNameOverride(this))
         findViewById<Button>(R.id.save).setOnClickListener {
             val wn = wakeNameField.text.toString()
@@ -360,13 +391,45 @@ class MainActivity : Activity() {
         refreshModelSetup()
     }
 
+    private fun refreshModelPicker() {
+        val hdOn = Prefs.hdVoiceEnabled(this)
+        if (hdVoiceSwitch.isChecked != hdOn) hdVoiceSwitch.isChecked = hdOn
+        hdVoiceLine.text = when {
+            !hdOn -> "Using Piper (fast offline)"
+            VoiceModels.hasKokoroFiles(filesDir) -> "Kokoro HD active · 24 kHz"
+            ModelDownloader.kokoroState == ModelDownloader.State.DOWNLOADING -> "Downloading Kokoro… " + ModelDownloader.kokoroPercent + "%"
+            ModelDownloader.kokoroState == ModelDownloader.State.ERROR -> "Paused: " + ModelDownloader.kokoroError.ifBlank { "retry" }
+            else -> "Neural voice · 313 MB"
+        }
+
+        val bigOn = Prefs.bigBrainEnabled(this)
+        if (bigBrainSwitch.isChecked != bigOn) bigBrainSwitch.isChecked = bigOn
+        bigBrainLine.text = when {
+            !bigOn -> "Using Qwen3-1.7B (fast)"
+            ModelDownloader.qwen4bState == ModelDownloader.State.DOWNLOADING -> "Downloading Qwen3-4B… " + ModelDownloader.qwen4bPercent + "%"
+            ModelDownloader.qwen4bState == ModelDownloader.State.ERROR -> "Paused: " + ModelDownloader.qwen4bError.ifBlank { "retry" }
+            LocalModel.is4bAvailable(this) && LocalModel.activeBrain == Brain.QWEN_4B -> "Qwen3-4B active"
+            LocalModel.is4bAvailable(this) && LocalModel.fallbackReason.isNotBlank() -> "Qwen3-1.7B (" + LocalModel.fallbackReason + ")"
+            LocalModel.is4bAvailable(this) -> "Downloaded · loads on next call"
+            else -> "Optional · 2.27 GB · 8 GB+ RAM"
+        }
+    }
+
     private fun refreshModelSetup() {
+        refreshModelPicker()
         if (ModelDownloader.allReady(this)) {
             if (ModelDownloader.kokoroState == ModelDownloader.State.DOWNLOADING) {
                 modelSetupBox.visibility = View.VISIBLE
                 modelSetupLine.text = ModelDownloader.statusLine()
                 modelProgress.visibility = View.VISIBLE
                 val pct = ModelDownloader.kokoroPercent.coerceIn(0, 100)
+                modelProgress.isIndeterminate = pct == 0
+                modelProgress.progress = pct
+            } else if (ModelDownloader.qwen4bState == ModelDownloader.State.DOWNLOADING) {
+                modelSetupBox.visibility = View.VISIBLE
+                modelSetupLine.text = ModelDownloader.statusLine()
+                modelProgress.visibility = View.VISIBLE
+                val pct = ModelDownloader.qwen4bPercent.coerceIn(0, 100)
                 modelProgress.isIndeterminate = pct == 0
                 modelProgress.progress = pct
             } else {

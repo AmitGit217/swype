@@ -1077,7 +1077,7 @@ def parse_act(words, into=None, submit=False):
 
 # ---------- simulated phone (for testing without a device) ----------
 
-def sim_phone(seconds):
+def sim_phone(seconds=120, seed_for_bot=None):
     code, relay = load_conf()
     state = {"busy": False, "n": 0, "task": "", "result": "", "wake": "", "app": "com.sec.android.app.launcher",
              "lines": ['[0] clickable "WhatsApp"', '[1] clickable "Chrome"'], "watch_until": 0, "seq": 0, "ws": None}
@@ -1186,8 +1186,31 @@ def sim_phone(seconds):
                 res = {"busy": False, "task_number": state["n"], "task": state["task"], "result": state["result"], "waiting_for_user_confirm": False}
             elif tool == "stop_task":
                 res = {"stopped": True}
-            elif tool in ("mini", "handoff", "teach", "forget", "cancel_job", "claim"):
-                mini = state.setdefault("mini", {"skills": [], "jobs": []})
+            elif tool in ("say", "say_append"):
+                txt = str(args.get("text") or "").strip()
+                if not txt:
+                    o = {"id": rid, "ok": False, "error": "text is required"}
+                else:
+                    said = state.setdefault("said", [])
+                    item = {
+                        "tool": tool,
+                        "escalation_id": str(args.get("escalation_id") or ""),
+                        "seq": int(args.get("seq", 0)),
+                        "text": txt,
+                        "done": bool(args.get("done", tool == "say")),
+                        "lang": str(args.get("lang") or ""),
+                    }
+                    said.append(item)
+                    res = {"delivered": "spoken", "escalation_id": item["escalation_id"], "seq": item["seq"], "done": item["done"], "call_open": True}
+            elif tool in ("mini", "handoff", "teach", "forget", "cancel_job", "claim", "escalations"):
+                if seed_for_bot is None and os.environ.get("SWYPE_SIM_FOR_BOT"):
+                    try:
+                        _seeded = json.loads(os.environ["SWYPE_SIM_FOR_BOT"])
+                    except ValueError:
+                        _seeded = []
+                else:
+                    _seeded = list(seed_for_bot or [])
+                mini = state.setdefault("mini", {"skills": [], "jobs": [], "for_bot": _seeded})
                 name = "Mini " + (state["wake"] or "your bot").title()
                 if tool == "teach":
                     mini["skills"] = [x for x in mini["skills"] if x["name"] != args.get("name")] + [{"name": args.get("name"), "steps": args.get("steps"), "phrases": args.get("phrases") or []}]
@@ -1208,9 +1231,26 @@ def sim_phone(seconds):
                 elif tool == "cancel_job":
                     res = {"cancelled": False}
                 elif tool == "claim":
-                    res = {"claimed": 0}
+                    ids = args.get("ids")
+                    before = list(mini.get("for_bot") or [])
+                    if ids:
+                        id_set = set(ids)
+                        kept_left = [j for j in before if j.get("id") not in id_set]
+                        claimed = len(before) - len(kept_left)
+                        mini["for_bot"] = kept_left
+                    else:
+                        claimed = len(before)
+                        mini["for_bot"] = []
+                    res = {"claimed": claimed}
+                elif tool == "escalations":
+                    fb = list(mini.get("for_bot") or [])
+                    claimed = 0
+                    if args.get("claim") and fb:
+                        claimed = len(fb)
+                        mini["for_bot"] = []
+                    res = {"count": len(fb), "escalations": fb, "for_bot": fb, "claimed": claimed, "answer_with": "swype_say"}
                 else:
-                    res = {"name": name, "brains": ["rules"], "offline": True, "skills": mini["skills"], "jobs": mini["jobs"], "for_bot": []}
+                    res = {"name": name, "brains": ["rules"], "offline": True, "skills": mini["skills"], "jobs": mini["jobs"], "for_bot": list(mini.get("for_bot") or [])}
             else:
                 o = {"id": rid, "ok": False, "error": "unknown tool"}
             if res is not None:
@@ -1423,10 +1463,19 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"link": {"type": "string"}}, "required": ["link"]}},
     {"name": "swype_pair_status", "description": "Check zero-setup pairing status (whether a phone is paired, detected AI name, relay URL, and whether a QR/deep-link handshake is currently waiting).",
      "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "swype_escalations", "description": "Pick up tasks that the small on-phone Mini AI escalated to the full AI. Returns pending escalated tasks plus optional current screen snapshot and optionally claims them in one call.",
+    {"name": "swype_escalations", "description": "Pick up tasks that the small on-phone Mini AI escalated to the full AI. Returns pending escalated tasks (with escalation_id, app, screen, call turns, memory) plus optional current screen snapshot and optionally claims them in one call. Answer live via swype_say.",
      "inputSchema": {"type": "object", "properties": {
          "claim": {"type": "boolean", "default": False, "description": "If true, claim the returned escalated tasks so they are not pushed again."},
-         "include_screen": {"type": "boolean", "default": True, "description": "If true, also include the latest screen snapshot for immediate context."}}}},
+         "include_screen": {"type": "boolean", "default": True, "description": "If true, also include the latest screen snapshot for immediate context."},
+         "wait_seconds": {"type": "number", "default": 0, "description": "Optional: poll up to N seconds (max 60) until a new escalation arrives."}}}},
+    {"name": "swype_say", "description": "Speak an answer directly into the user's active Swype voice call (two-way live Draven reply). Use append=True + done=False for streaming chunks, then done=True on the final chunk.",
+     "inputSchema": {"type": "object", "properties": {
+         "text": {"type": "string", "description": "The spoken reply text (required, max 1200 chars per chunk)."},
+         "escalation_id": {"type": "string", "description": "The escalation_id from swype_escalations so Swype routes and dedupes cleanly."},
+         "seq": {"type": "integer", "default": 0, "description": "Monotonic chunk sequence number (0, 1, 2, ...)."},
+         "done": {"type": "boolean", "default": True, "description": "True when this is the final chunk of the reply."},
+         "append": {"type": "boolean", "default": False, "description": "If true, uses say_append to stream onto the active speech turn."},
+         "lang": {"type": "string", "description": "Optional language hint ('en' or 'es')."}}, "required": ["text"]}},
 ]
 
 MINI_TOOLS = {"swype_mini": "mini", "swype_mini_handoff": "handoff", "swype_mini_teach": "teach", "swype_mini_forget": "forget",
@@ -1520,31 +1569,66 @@ def mcp(tunnel=True):
             return {"ok": True, "result": pair_status(pending_pair)}
         if name == "swype_escalations":
             lv = L()
-            m = lv.request("mini")
-            if not m.get("ok"):
-                return m
-            mini_res = m.get("result") or {}
-            kept = mini_res.get("kept") or mini_res.get("escalated") or []
+            wait_s = min(60.0, max(0.0, float(a.get("wait_seconds") or 0)))
+            deadline = time.time() + wait_s
+            kept = []
+            while True:
+                m = lv.request("mini")
+                if not m.get("ok"):
+                    return m
+                mini_res = m.get("result") or {}
+                raw_kept = mini_res.get("for_bot")
+                if raw_kept is None:
+                    raw_kept = mini_res.get("kept") or mini_res.get("escalated") or []
+                kept = []
+                for t in raw_kept:
+                    if isinstance(t, dict):
+                        item = dict(t)
+                        eid = item.get("escalation_id") or item.get("id") or ""
+                        if eid:
+                            item["escalation_id"] = eid
+                        item.setdefault("reply_with", "swype_say")
+                        kept.append(item)
+                if kept or time.time() >= deadline:
+                    break
+                time.sleep(min(1.0, max(0.1, deadline - time.time())))
             claimed_count = 0
             if a.get("claim") and kept:
-                ids = [t.get("id") for t in kept if isinstance(t, dict) and t.get("id")]
+                ids = [t.get("id") or t.get("escalation_id") for t in kept if t.get("id") or t.get("escalation_id")]
                 cl = lv.request("claim", {"ids": ids} if ids else {})
                 if cl.get("ok"):
                     claimed_count = (cl.get("result") or {}).get("claimed", len(ids) or len(kept))
-            out = {
+            out_res = {
                 "bot": bot_name() or "",
                 "count": len(kept),
                 "escalations": kept,
                 "claimed": claimed_count,
+                "answer_with": "swype_say",
             }
             if a.get("include_screen", True):
                 if lv.watching:
-                    out["screen"] = lv.mirror.as_dict()
+                    out_res["screen"] = lv.mirror.as_dict()
                 else:
                     obs = lv.request("observe")
                     if obs.get("ok"):
-                        out["screen"] = obs.get("result")
-            return {"ok": True, "result": out}
+                        out_res["screen"] = obs.get("result")
+            return {"ok": True, "result": out_res}
+        if name == "swype_say":
+            txt = str(a.get("text") or "").strip()
+            if not txt:
+                return {"ok": False, "error": "text is required"}
+            lv = L()
+            append = bool(a.get("append", False))
+            tool_name = "say_append" if append else "say"
+            payload = {
+                "text": txt,
+                "escalation_id": str(a.get("escalation_id") or ""),
+                "seq": int(a.get("seq", 0)),
+                "done": bool(a.get("done", not append)),
+            }
+            if a.get("lang"):
+                payload["lang"] = str(a.get("lang"))
+            return lv.request(tool_name, payload)
         return {"ok": False, "error": "unknown tool"}
 
     for line in sys.stdin:
@@ -1603,7 +1687,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["pair", "pair-link", "ping", "observe", "run", "status", "stop", "mcp", "session",
                                     "screen", "events", "act", "watch", "unwatch", "wake-name", "sim-phone",
-                                    "mini", "handoff", "teach", "pair-join", "qr", "mcp-config"])
+                                    "mini", "handoff", "teach", "pair-join", "qr", "mcp-config", "escalations", "say"])
     ap.add_argument("rest", nargs="*")
     ap.add_argument("--wait", type=float, default=0)
     ap.add_argument("--relay", default="")
@@ -1616,6 +1700,12 @@ def main():
     ap.add_argument("--phrase", action="append")
     ap.add_argument("--qr", action="store_true", help="pair-link: also print the link as a QR code")
     ap.add_argument("--png", default="", help="pair-link / qr: write the QR code as a PNG here")
+    ap.add_argument("--claim", action="store_true", help="escalations: claim pending tasks")
+    ap.add_argument("--id", dest="escalation_id", default="", help="say: escalation_id to answer")
+    ap.add_argument("--seq", type=int, default=0, help="say: chunk sequence number")
+    ap.add_argument("--append", action="store_true", help="say: stream onto active reply (say_append)")
+    ap.add_argument("--not-done", action="store_true", help="say: more chunks will follow")
+    ap.add_argument("--lang", default="", help="say: language hint ('en' or 'es')")
     a = ap.parse_args()
     if a.relay:
         os.environ["SWYPE_RELAY"] = a.relay
@@ -1670,6 +1760,40 @@ def main():
         r = smart_call("act", parse_act(a.rest, a.into, a.submit), timeout=150)
     elif a.cmd == "mini":
         r = smart_call("mini")
+    elif a.cmd == "escalations":
+        deadline = time.time() + min(60.0, max(0.0, float(a.wait or 0)))
+        while True:
+            r = smart_call("mini")
+            if not r.get("ok"):
+                break
+            mres = r.get("result") or {}
+            fb = mres.get("for_bot")
+            if fb is None:
+                fb = mres.get("kept") or mres.get("escalated") or []
+            kept = [dict(t, escalation_id=t.get("escalation_id") or t.get("id") or "") for t in fb if isinstance(t, dict)]
+            if kept or time.time() >= deadline:
+                claimed = 0
+                if a.claim and kept:
+                    ids = [t.get("id") or t.get("escalation_id") for t in kept if t.get("id") or t.get("escalation_id")]
+                    cl = smart_call("claim", {"ids": ids} if ids else {})
+                    if cl.get("ok"):
+                        claimed = (cl.get("result") or {}).get("claimed", len(kept))
+                r = {"ok": True, "result": {"count": len(kept), "escalations": kept, "claimed": claimed, "answer_with": "swype_say"}}
+                break
+            time.sleep(min(1.0, max(0.1, deadline - time.time())))
+    elif a.cmd == "say":
+        if not a.rest:
+            sys.exit("say needs text to speak")
+        tool_name = "say_append" if a.append else "say"
+        payload = {
+            "text": " ".join(a.rest),
+            "escalation_id": a.escalation_id,
+            "seq": a.seq,
+            "done": not a.not_done and not a.append,
+        }
+        if a.lang:
+            payload["lang"] = a.lang
+        r = smart_call(tool_name, payload)
     elif a.cmd == "handoff":
         if not a.rest:
             sys.exit("handoff needs a task")
