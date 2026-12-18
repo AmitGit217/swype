@@ -23,4 +23,27 @@ class AgentProtocolTest {
         val p = AgentProtocol.userPrompt("say hi", "[0] button \"Send\"", listOf("Tap [1] → ok"))
         assertTrue(p.contains("say hi") && p.contains("[0] button") && p.contains("Tap [1]"))
     }
+
+    @Test fun parsePlanValidatesMultiStepAndEnforcesBounds() {
+        val multi = AgentProtocol.parsePlan(
+            """[{"action":"type","index":1,"text":"hola"},{"action":"tap","index":2}]""",
+            screenLen = 5,
+        )
+        assertTrue(multi.ok)
+        assertEquals(2, multi.steps.size)
+        assertEquals(AgentAction.Type(1, "hola"), multi.steps[0])
+        assertEquals(AgentAction.Tap(2, null), multi.steps[1])
+
+        // Out-of-bounds index must fail
+        val oob = AgentProtocol.parsePlan("""{"action":"tap","index":9}""", screenLen = 5)
+        assertTrue(!oob.ok)
+
+        // Prose-wrapped single action still works when index is in bounds, but fails when out of bounds
+        val chattyOk = AgentProtocol.parsePlan("""Sure! {"action":"tap","index":3}""", screenLen = 5)
+        assertTrue(chattyOk.ok)
+        assertEquals(listOf(AgentAction.Tap(3, null)), chattyOk.steps)
+
+        val chattyOob = AgentProtocol.parsePlan("""Sure! {"action":"tap","index":8}""", screenLen = 5)
+        assertTrue(!chattyOob.ok)
+    }
 }

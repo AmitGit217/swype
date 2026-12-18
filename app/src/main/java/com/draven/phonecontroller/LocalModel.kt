@@ -549,15 +549,45 @@ object LocalModel {
         screenW: Int = 0,
         screenH: Int = 0,
         focusedField: RectBox? = null,
+        task: String = "",
     ): String {
-        val prioritized = els.filter { it.clickable || it.editable } + els.filter { !it.clickable && !it.editable }
-        val seen = HashSet<String>()
         val items = ArrayList<Pair<String, String>>()
-        for (e in prioritized) {
-            val lbl = if (e.password) "(password field)" else e.label().trim()
-            if (lbl.isEmpty() || !seen.add(lbl.lowercase())) continue
-            items.add(e.kind() to lbl)
-            if (items.size >= max) break
+        val pruned = if (els.isNotEmpty()) {
+            val nodes = els.map { e ->
+                SwypeCore.PruneNode(
+                    text = e.text,
+                    desc = e.desc.ifBlank { e.tooltip.ifBlank { e.stateDesc } },
+                    hint = e.hint,
+                    id = e.id,
+                    cls = e.cls,
+                    clickable = e.clickable,
+                    editable = e.editable,
+                    scrollable = e.scrollable,
+                    password = e.password,
+                    bounds = intArrayOf(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
+                )
+            }
+            SwypeCore.pruneNodes(nodes, task = task, limit = max, screenW = screenW, screenH = screenH)
+        } else null
+        if (pruned != null && pruned.indexMap.isNotEmpty()) {
+            val seen = HashSet<String>()
+            for (origIdx in pruned.indexMap) {
+                val e = els.getOrNull(origIdx) ?: continue
+                val lbl = if (e.password) "(password field)" else e.label().trim()
+                if (lbl.isEmpty() || !seen.add(lbl.lowercase())) continue
+                items.add(e.kind() to lbl)
+                if (items.size >= max) break
+            }
+        }
+        if (items.isEmpty()) {
+            val prioritized = els.filter { it.clickable || it.editable } + els.filter { !it.clickable && !it.editable }
+            val seen = HashSet<String>()
+            for (e in prioritized) {
+                val lbl = if (e.password) "(password field)" else e.label().trim()
+                if (lbl.isEmpty() || !seen.add(lbl.lowercase())) continue
+                items.add(e.kind() to lbl)
+                if (items.size >= max) break
+            }
         }
         if (screenW > 0 && screenH > 0 && items.size < max) {
             val iconNodes = els.mapIndexed { idx, e ->
@@ -583,12 +613,14 @@ object LocalModel {
         screenElements: String,
         appLabel: String?,
         triedSteps: Collection<String> = emptyList(),
+        memoryHint: String? = null,
     ): String {
         val sb = StringBuilder()
         sb.append("A phone action failed. Pick the best recovery step (or 2-step JSON plan) from the live screen.\n")
         sb.append("Failed action: ").append(failedAction).append("\n")
         sb.append("Reason: ").append(reason).append("\n")
         if (!appLabel.isNullOrBlank()) sb.append("Current app: ").append(appLabel).append("\n")
+        if (!memoryHint.isNullOrBlank()) sb.append("User memory: ").append(memoryHint.take(220)).append("\n")
         if (triedSteps.isNotEmpty()) sb.append("Already tried (do NOT repeat): ").append(triedSteps.take(4).joinToString(", ")).append("\n")
         sb.append("Visible elements on screen now: ").append(screenElements.take(800)).append("\n")
         sb.append("Reply with ONE action line or compact 2-step JSON ({\"steps\":[...]}) and nothing else:\n")
@@ -607,11 +639,12 @@ object LocalModel {
         screenElements: String,
         appLabel: String?,
         triedSteps: Collection<String> = emptyList(),
+        memoryHint: String? = null,
     ): ModelActions.Decision.Act? {
         val e = engine ?: return null
         if (!e.isInitialized() || screenElements.isBlank()) return null
         return try {
-            val sys = replanPrompt(failedAction, reason, screenElements, appLabel, triedSteps)
+            val sys = replanPrompt(failedAction, reason, screenElements, appLabel, triedSteps, memoryHint)
             val conv = e.createConversation(ConversationConfig(
                 systemInstruction = Contents.of(sys),
                 thinkingConfig = ThinkingConfig(enableThinking = false),

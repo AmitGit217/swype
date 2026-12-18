@@ -508,11 +508,71 @@ class PhoneActions(private val svc: ControllerService) {
     /** Label of the app in front (not this call, when another app window is visible). */
     fun foregroundAppLabel(): String = readScreenForCall().appLabel
 
-    fun describeForModel(els: List<UiElement>): String {
-        val sb = StringBuilder()
+    fun describeForModel(els: List<UiElement>, task: String = ""): String =
+        describeForModelPruned(els, task = task).first
+
+    /**
+     * Task-aware screen description powered by Rust [SwypeCore.pruneNodes], returning both the
+     * numbered prompt text and the indexMap from prompt index -> original [els] index.
+     * Appends unlabeled spatial icon fallbacks so icon-only controls remain tappable by index.
+     */
+    fun describeForModelPruned(els: List<UiElement>, task: String = "", limit: Int = 150): Pair<String, List<Int>> {
+        if (els.isEmpty()) return "" to emptyList()
         val dm = svc.resources.displayMetrics
         val focused = focusedInput()?.bounds?.let { RectBox(it.left, it.top, it.right, it.bottom) }
         val screen = if (dm.widthPixels > 0 && dm.heightPixels > 0) ScreenBox(dm.widthPixels, dm.heightPixels, focused) else null
+        val pruneNodes = els.map { e ->
+            SwypeCore.PruneNode(
+                text = e.text,
+                desc = e.desc.ifBlank { e.tooltip.ifBlank { e.stateDesc } },
+                hint = e.hint,
+                id = e.id,
+                cls = e.cls,
+                clickable = e.clickable,
+                editable = e.editable,
+                scrollable = e.scrollable,
+                password = e.password,
+                bounds = intArrayOf(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
+            )
+        }
+        val pruned = SwypeCore.pruneNodes(
+            nodes = pruneNodes,
+            task = task,
+            limit = limit,
+            screenW = dm.widthPixels,
+            screenH = dm.heightPixels,
+        )
+        if (pruned != null && pruned.indexMap.isNotEmpty()) {
+            val sb = StringBuilder(pruned.text)
+            val indexMap = ArrayList<Int>(pruned.indexMap)
+            if (screen != null && indexMap.size < limit) {
+                val keptSet = indexMap.toHashSet()
+                val iconNodes = els.mapIndexed { idx, e ->
+                    IconNode(
+                        index = idx, cls = e.cls, id = e.id, clickable = e.clickable,
+                        hasLabel = e.text.isNotBlank() || e.desc.isNotBlank() || e.tooltip.isNotBlank() || e.hint.isNotBlank(),
+                        bounds = RectBox(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
+                    )
+                }
+                val bars = IconFallback.detectIconBars(iconNodes, screen)
+                var addedIcons = 0
+                for (i in els.indices) {
+                    if (addedIcons >= 4 || indexMap.size >= limit) break
+                    if (i in keptSet) continue
+                    if (IconFallback.isUnlabeledIcon(iconNodes[i], screen)) {
+                        val promptIdx = indexMap.size
+                        indexMap.add(i)
+                        val tag = "icon: " + IconFallback.regionTag(iconNodes[i].bounds, screen, bars[i])
+                        sb.append('[').append(promptIdx).append("] ").append(els[i].kind())
+                            .append(" \"").append(tag).append("\"\n")
+                        addedIcons++
+                    }
+                }
+            }
+            return sb.toString() to indexMap
+        }
+        val sb = StringBuilder()
+        val indexMap = ArrayList<Int>()
         val iconNodes = if (screen != null) els.mapIndexed { idx, e ->
             IconNode(
                 index = idx, cls = e.cls, id = e.id, clickable = e.clickable,
@@ -521,17 +581,18 @@ class PhoneActions(private val svc: ControllerService) {
             )
         } else emptyList()
         val bars = if (screen != null) IconFallback.detectIconBars(iconNodes, screen) else emptyMap()
-        els.take(150).forEachIndexed { i, e ->
+        els.take(limit).forEachIndexed { i, e ->
             val rawLabel = if (e.password) "(password field)" else e.label().take(80)
             val displayLabel = if (rawLabel.isBlank() && screen != null && i < iconNodes.size && IconFallback.isUnlabeledIcon(iconNodes[i], screen)) {
                 "icon: " + IconFallback.regionTag(iconNodes[i].bounds, screen, bars[i])
             } else rawLabel
+            indexMap.add(i)
             sb.append('[').append(i).append("] ").append(e.kind()).append(' ')
             sb.append('"').append(displayLabel).append('"')
             if (e.editable && e.hint.isNotBlank() && e.hint != e.label()) sb.append(" hint=\"").append(e.hint.take(40)).append('"')
             if (e.scrollable) sb.append(" scrollable")
             sb.append('\n')
         }
-        return sb.toString()
+        return sb.toString() to indexMap
     }
 }

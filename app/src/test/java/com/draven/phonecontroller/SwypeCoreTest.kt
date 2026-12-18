@@ -77,4 +77,37 @@ class SwypeCoreTest {
         assertEquals(UpdateChecker.Version(0, 3, 18), SwypeCore.parseVersion("v0.3.18"))
         assertNull(SwypeCore.parseVersion("models-v1"))
     }
+
+    @Test
+    fun pruneNodesPrioritizesTaskMatchesAndMapsIndices() {
+        val nodes = ArrayList<SwypeCore.PruneNode>()
+        // Off-screen node should be dropped
+        nodes.add(SwypeCore.PruneNode("Hidden", "", "", "", "android.widget.Button", true, false, false, false, intArrayOf(0, -100, 100, -10)))
+        // Empty non-interactive node should be dropped
+        nodes.add(SwypeCore.PruneNode("", "", "", "", "android.view.View", false, false, false, false, intArrayOf(0, 0, 100, 100)))
+        // Duplicate static text rows
+        for (i in 1..6) {
+            nodes.add(SwypeCore.PruneNode("Feed item", "", "", "", "android.widget.TextView", false, false, false, false, intArrayOf(0, i * 100, 1000, i * 100 + 80)))
+        }
+        // Unrelated clickable rows
+        for (i in 1..5) {
+            nodes.add(SwypeCore.PruneNode("Row " + i, "", "", "", "android.widget.TextView", true, false, false, false, intArrayOf(0, i * 100, 1000, i * 100 + 80)))
+        }
+        // Target button at the end (orig index 13)
+        val targetOrig = nodes.size
+        nodes.add(SwypeCore.PruneNode("Send", "", "", "btn_send", "android.widget.Button", true, false, false, false, intArrayOf(800, 1800, 1000, 1900)))
+
+        val json = SwypeCore.buildPruneInputJson(nodes, task = "tap send", limit = 4, screenW = 1080, screenH = 2340)
+        assertTrue(json.contains("\"task\":\"tap send\""))
+
+        val pruned = SwypeCore.pruneNodes(nodes, task = "tap send", limit = 4, screenW = 1080, screenH = 2340)
+        assertNotNull(pruned)
+        assertEquals(4, pruned!!.keptCount)
+        assertTrue(pruned.text.contains("Send"))
+        assertTrue(pruned.indexMap.contains(targetOrig))
+        val promptIdx = pruned.indexMap.indexOf(targetOrig)
+        assertEquals(targetOrig, SwypeCore.resolvePrunedIndex(pruned.indexMap, promptIdx))
+        assertNull(SwypeCore.resolvePrunedIndex(pruned.indexMap, -1))
+        assertNull(SwypeCore.resolvePrunedIndex(pruned.indexMap, pruned.indexMap.size))
+    }
 }

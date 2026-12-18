@@ -272,14 +272,17 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         for (attempt in 1..2) {
             checkpoint()
             val focused = act.focusedInput()?.bounds?.let { RectBox(it.left, it.top, it.right, it.bottom) }
+            val appLabel = act.foregroundAppLabel()
             val compact = LocalModel.compactElements(
                 els = svc.watch.elements(),
                 screenW = dm.widthPixels,
                 screenH = dm.heightPixels,
                 focusedField = focused,
+                task = lastFailed,
             )
             if (compact.isBlank()) return if (attempt == 1) ReplanResult.Unavailable else ReplanResult.Failed(lastReason)
-            val recovery = LocalModel.replan(lastFailed, lastReason, compact, act.foregroundAppLabel(), tried)
+            val memHint = try { svc.mini.memoryHint(lastFailed + " " + appLabel) } catch (_: Exception) { null }
+            val recovery = LocalModel.replan(lastFailed, lastReason, compact, appLabel, tried, memoryHint = memHint)
                 ?: return if (attempt == 1) ReplanResult.Unavailable else ReplanResult.Failed(lastReason)
             val nextSteps = LiveLoop.filterRecoverySteps(failed, recovery.steps, tried, maxSteps = 2)
             if (nextSteps.isEmpty()) return if (attempt == 1) ReplanResult.Unavailable else ReplanResult.Failed(lastReason)
@@ -402,61 +405,76 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             checkpoint()
             // Newest screen, read after the last action settled (never an older one).
             val els = svc.watch.elements()
+            val (screenText, indexMap) = act.describeForModelPruned(els, task = objective)
             svc.overlay.act("🧠", "")
-            val raw = ModelClient.complete(cfg, AgentProtocol.SYSTEM, AgentProtocol.userPrompt(objective, act.describeForModel(els), history))
+            val raw = ModelClient.complete(cfg, AgentProtocol.SYSTEM, AgentProtocol.userPrompt(objective, screenText, history))
             checkpoint()
-            val a = AgentProtocol.parse(raw)
-            StepLog.add("🤖 " + a.describe())
-            if (a is AgentAction.Done) { if (a.answer.isNotBlank()) StepLog.add("💬 " + a.answer); return }
-            if (a is AgentAction.Invalid) {
+            val plan = AgentProtocol.parsePlan(raw, screenLen = indexMap.size)
+            if (!plan.ok || plan.steps.isEmpty()) {
+                val why = plan.errors.joinToString("; ").ifBlank { "invalid reply" }
+                StepLog.add("🤖 Invalid plan: " + why)
                 invalid++
                 if (invalid >= 3) { fail("Model gave 3 bad replies"); return }
-                history.add(a.describe() + " → invalid reply"); continue
+                history.add("Invalid reply (" + why + ")"); continue
             }
-            val before = svc.watch.sig()
-            val seq0 = svc.watch.seq
-            val at = System.currentTimeMillis()
-            val rec = state.record(a.describe(), at)
-            val err: String? = when (a) {
-                is AgentAction.Tap -> {
-                    val e = a.index?.let { els.getOrNull(it) } ?: a.label?.let { act.find(it, els) }
-                    when {
-                        e == null -> "element not found"
-                        !gateTap(e) -> CANCELLED
-                        !act.click(e) -> "tap failed"
-                        else -> null
+            invalid = 0
+            for (a in plan.steps) {
+                checkpoint()
+                StepLog.add("🤖 " + a.describe())
+                if (a is AgentAction.Done) { if (a.answer.isNotBlank()) StepLog.add("💬 " + a.answer); return }
+                val before = svc.watch.sig()
+                val seq0 = svc.watch.seq
+                val at = System.currentTimeMillis()
+                val rec = state.record(a.describe(), at)
+                val err: String? = when (a) {
+                    is AgentAction.Tap -> {
+                        val mapped = a.index?.let { SwypeCore.resolvePrunedIndex(indexMap, it) }
+                        val e = mapped?.let { els.getOrNull(it) } ?: a.label?.let { act.find(it, els) }
+                        when {
+                            e == null -> "element not found"
+                            !gateTap(e) -> CANCELLED
+                            !act.click(e) -> "tap failed"
+                            else -> null
+                        }
                     }
-                }
-                is AgentAction.Type -> {
-                    val e = a.index?.let { els.getOrNull(it) }?.takeIf { it.editable }
-                        ?: act.focusedInput() ?: els.firstOrNull { it.editable }
-                    when {
-                        e == null -> "no text field"
-                        !gateType(e) -> CANCELLED
-                        !act.typeInto(e, a.text) -> "typing failed"
-                        else -> null
+                    is AgentAction.Type -> {
+                        val mapped = a.index?.let { SwypeCore.resolvePrunedIndex(indexMap, it) }
+                        val e = mapped?.let { els.getOrNull(it) }?.takeIf { it.editable }
+                            ?: act.focusedInput() ?: els.firstOrNull { it.editable }
+                        when {
+                            e == null -> "no text field"
+                            !gateType(e) -> CANCELLED
+                            !act.typeInto(e, a.text) -> "typing failed"
+                            else -> null
+                        }
                     }
+                    is AgentAction.Scroll -> if (act.scroll(a.down)) null else "nothing to scroll"
+                    is AgentAction.Back -> if (act.back()) null else "back failed"
+                    is AgentAction.Home -> if (act.home()) null else "home failed"
+                    is AgentAction.Open -> act.openAppVerified(a.app).first
+                    is AgentAction.Wait -> { pause(a.seconds * 1000L); null }
+                    else -> null
                 }
-                is AgentAction.Scroll -> if (act.scroll(a.down)) null else "nothing to scroll"
-                is AgentAction.Back -> if (act.back()) null else "back failed"
-                is AgentAction.Home -> if (act.home()) null else "home failed"
-                is AgentAction.Open -> act.openAppVerified(a.app).first
-                is AgentAction.Wait -> { pause(a.seconds * 1000L); null }
-                else -> null
+                if (err == CANCELLED) return
+                var outcome = err ?: "sent"
+                var verified = false
+                if (err == null) {
+                    rec.sent = true
+                    settle(seq0)
+                    val after = svc.watch.sig()
+                    val changed = LiveLoop.verify(Expect.ScreenChanges, before, after, at) == Verdict.VERIFIED
+                    verified = changed || a is AgentAction.Wait
+                    rec.verified = verified
+                    outcome = if (verified) "ok, screen changed" else "sent, but the screen did not change"
+                }
+                // The model sees what really happened and replans from the new screen.
+                history.add(a.describe() + " → " + outcome)
+                if (err != null) {
+                    StepLog.add("  ✗ " + err)
+                    break
+                }
+                if (!verified) break
             }
-            if (err == CANCELLED) return
-            var outcome = err ?: "sent"
-            if (err == null) {
-                rec.sent = true
-                settle(seq0)
-                val after = svc.watch.sig()
-                val changed = LiveLoop.verify(Expect.ScreenChanges, before, after, at) == Verdict.VERIFIED
-                rec.verified = changed || a is AgentAction.Wait
-                outcome = if (rec.verified) "ok, screen changed" else "sent, but the screen did not change"
-            }
-            // The model sees what really happened and replans from the new screen.
-            history.add(a.describe() + " → " + outcome)
-            if (err != null) StepLog.add("  ✗ " + err)
         }
         fail("Stopped after " + AgentProtocol.MAX_STEPS + " steps")
     }

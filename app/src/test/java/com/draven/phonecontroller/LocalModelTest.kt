@@ -96,4 +96,24 @@ class LocalModelTest {
         val sys = LocalModel.systemPrompt("Mini Draven", "Draven", "en", null, null, emptyList(), actions = true)
         assertTrue(sys.contains("\"steps\""))
     }
+
+    @Test fun replanPromptIncludesOptionalPhoneMemoryHint() {
+        val withHint = LocalModel.replanPrompt(
+            failedAction = "tap mom",
+            reason = "not found",
+            screenElements = "[1] clickable \"Maria\"",
+            appLabel = "WhatsApp",
+            triedSteps = listOf("tap mom"),
+            memoryHint = "mom -> Maria (WhatsApp)",
+        )
+        assertTrue(withHint.contains("User memory: mom -> Maria (WhatsApp)"))
+
+        val withoutHint = LocalModel.replanPrompt(
+            failedAction = "tap mom",
+            reason = "not found",
+            screenElements = "[1] clickable \"Maria\"",
+            appLabel = "WhatsApp",
+        )
+        assertFalse(withoutHint.contains("User memory:"))
+    }
 }

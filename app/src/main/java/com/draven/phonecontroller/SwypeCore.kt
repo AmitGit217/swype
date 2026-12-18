@@ -67,6 +67,162 @@ object SwypeCore {
         native = { decodePrunedScreenJson(nativePruneScreen(inputJson)) }
     )
 
+
+    /** Pure-JVM snapshot of a UiElement for Rust [pruneScreen] and its Kotlin fallback. */
+    data class PruneNode(
+        val text: String,
+        val desc: String,
+        val hint: String,
+        val id: String,
+        val cls: String,
+        val clickable: Boolean,
+        val editable: Boolean,
+        val scrollable: Boolean,
+        val password: Boolean,
+        val bounds: IntArray? = null,
+    )
+
+    fun buildPruneInputJson(
+        nodes: List<PruneNode>,
+        task: String = "",
+        limit: Int = 150,
+        screenW: Int = 0,
+        screenH: Int = 0,
+    ): String {
+        val arr = JSONArray()
+        for (n in nodes) {
+            val o = JSONObject()
+                .put("text", n.text)
+                .put("desc", n.desc)
+                .put("hint", n.hint)
+                .put("id", n.id)
+                .put("cls", n.cls)
+                .put("clickable", n.clickable)
+                .put("editable", n.editable)
+                .put("scrollable", n.scrollable)
+                .put("password", n.password)
+                .put("visible", true)
+            if (n.bounds != null && n.bounds.size == 4) {
+                o.put("bounds", JSONArray().put(n.bounds[0]).put(n.bounds[1]).put(n.bounds[2]).put(n.bounds[3]))
+            }
+            arr.put(o)
+        }
+        val root = JSONObject()
+            .put("elements", arr)
+            .put("task", task)
+            .put("limit", limit.coerceAtLeast(1))
+        if (screenW > 0 && screenH > 0) {
+            root.put("screen", JSONArray().put(screenW).put(screenH))
+        }
+        return root.toString()
+    }
+
+    /**
+     * Task-aware screen pruning: runs in Rust (libswype_core.so) on arm64-v8a with a
+     * parity Kotlin fallback on JVM/non-arm64 so prompt tokens focus on relevant controls.
+     */
+    fun pruneNodes(
+        nodes: List<PruneNode>,
+        task: String = "",
+        limit: Int = 150,
+        screenW: Int = 0,
+        screenH: Int = 0,
+    ): PrunedScreen? {
+        if (nodes.isEmpty()) return PrunedScreen("", emptyList(), 0, 0)
+        val inputJson = buildPruneInputJson(nodes, task, limit, screenW, screenH)
+        return pruneScreen(inputJson) ?: pruneNodesKotlin(nodes, task, limit, screenW, screenH)
+    }
+
+    /** Maps a pruned prompt index back to the original UiElement index, or null if out of bounds. */
+    fun resolvePrunedIndex(indexMap: List<Int>, promptIndex: Int): Int? =
+        if (promptIndex in indexMap.indices) indexMap[promptIndex] else null
+
+    internal fun pruneNodesKotlin(
+        nodes: List<PruneNode>,
+        task: String = "",
+        limit: Int = 150,
+        screenW: Int = 0,
+        screenH: Int = 0,
+    ): PrunedScreen {
+        val cap = limit.coerceAtLeast(1)
+        val taskTokens = task.split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 }
+            .map { it.lowercase() }
+            .toSet()
+
+        data class Candidate(
+            val orig: Int,
+            val kind: String,
+            val label: String,
+            val hint: String,
+            val editable: Boolean,
+            val scrollable: Boolean,
+            val score: Int,
+        )
+
+        val seen = HashSet<String>()
+        val candidates = ArrayList<Candidate>(nodes.size)
+        nodes.forEachIndexed { idx, n ->
+            if (n.bounds != null && n.bounds.size == 4) {
+                val l = n.bounds[0]; val t = n.bounds[1]; val r = n.bounds[2]; val b = n.bounds[3]
+                if (r <= l || b <= t) return@forEachIndexed
+                if (screenW > 0 && screenH > 0 && (r <= 0 || b <= 0 || l >= screenW || t >= screenH)) {
+                    return@forEachIndexed
+                }
+            }
+            val rawLabel = when {
+                n.password -> "(password field)"
+                n.text.isNotBlank() -> n.text.trim()
+                n.desc.isNotBlank() -> n.desc.trim()
+                n.hint.isNotBlank() -> n.hint.trim()
+                else -> n.id.substringAfterLast('/').trim()
+            }
+            if (rawLabel.isBlank() && !n.editable && !n.scrollable) return@forEachIndexed
+            val kind = when {
+                n.editable -> "field"
+                n.cls.endsWith("Button") || n.cls.endsWith("ImageButton") -> "button"
+                n.cls.endsWith("CheckBox") || n.cls.endsWith("Switch") -> "toggle"
+                n.clickable -> "clickable"
+                n.scrollable -> "list"
+                else -> "text"
+            }
+            val dedupKey = kind + "|" + rawLabel.lowercase()
+            if (!seen.add(dedupKey)) return@forEachIndexed
+
+            var score = 0
+            if (n.editable) score += 60
+            if (n.clickable) score += 45
+            if (n.scrollable) score += 15
+            if (rawLabel.isNotBlank()) score += 10
+            if (taskTokens.isNotEmpty()) {
+                val hay = (rawLabel + " " + n.hint + " " + n.id).lowercase()
+                for (tok in taskTokens) {
+                    if (hay.contains(tok)) score += 100
+                }
+            }
+            candidates.add(Candidate(idx, kind, rawLabel.take(80), n.hint.trim().take(40), n.editable, n.scrollable, score))
+        }
+
+        val kept = if (candidates.size <= cap) candidates
+        else candidates.sortedWith(compareByDescending<Candidate> { it.score }.thenBy { it.orig })
+            .take(cap)
+            .sortedBy { it.orig }
+
+        val sb = StringBuilder()
+        val indexMap = ArrayList<Int>(kept.size)
+        kept.forEachIndexed { promptIdx, c ->
+            indexMap.add(c.orig)
+            sb.append('[').append(promptIdx).append("] ").append(c.kind)
+                .append(" \"").append(c.label).append('"')
+            if (c.editable && c.hint.isNotBlank() && c.hint != c.label) {
+                sb.append(" hint=\"").append(c.hint).append('"')
+            }
+            if (c.scrollable) sb.append(" scrollable")
+            sb.append('\n')
+        }
+        return PrunedScreen(sb.toString(), indexMap, nodes.size, kept.size)
+    }
+
     fun parseVersion(raw: String?): UpdateChecker.Version? {
         if (raw == null) return null
         return call(

@@ -29,7 +29,7 @@ object AgentProtocol {
     val SYSTEM = """
 You control an Android phone for the user, one action at a time.
 You get the task, the actions done so far, and the current screen as a numbered list of elements.
-Reply with exactly ONE JSON object and nothing else. Allowed actions:
+Reply with ONE JSON object (or a JSON array of 2-3 sequential actions on the same screen) and nothing else. Allowed actions:
 {"action":"tap","index":3}
 {"action":"type","index":5,"text":"hello"}   (index of an editable field; omit index to type into the focused field)
 {"action":"scroll","direction":"down"}        (or "up")
@@ -54,6 +54,29 @@ If the task is finished or impossible, reply done.
     }
 
     fun parse(raw: String): AgentAction = SwypeCore.parseAction(raw)
+
+    /**
+     * Validates a single-step or multi-step JSON plan via Rust [SwypeCore.validatePlan] (with bounds
+     * checks against [screenLen]). Falls back to single-object extraction only for prose-wrapped replies
+     * from chatty remote models, still enforcing index bounds.
+     */
+    fun parsePlan(raw: String, screenLen: Int = -1): SwypeCore.PlanCheck {
+        val strict = SwypeCore.validatePlan(raw, screenLen)
+        if (strict.ok && strict.steps.isNotEmpty()) return strict
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("[")) return strict
+        val single = parse(raw)
+        if (single is AgentAction.Invalid) return strict
+        val idx = when (single) {
+            is AgentAction.Tap -> single.index
+            is AgentAction.Type -> single.index
+            else -> null
+        }
+        if (idx != null && (idx < 0 || (screenLen >= 0 && idx >= screenLen))) {
+            return SwypeCore.PlanCheck(false, emptyList(), listOf("step 0: index " + idx + " out of bounds"))
+        }
+        return SwypeCore.PlanCheck(true, listOf(single), emptyList())
+    }
 
     internal fun parseKotlin(raw: String): AgentAction {
         val start = raw.indexOf('{')
