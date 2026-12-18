@@ -3,6 +3,7 @@ package com.draven.phonecontroller
 import android.content.Context
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Engine
@@ -35,6 +36,9 @@ object LocalModel {
 
     private var engine: Engine? = null
     private val lock = Any()
+    private val sessionLock = Any()
+    private var warmConv: Conversation? = null
+    private val warmTracker = WarmSessionTracker()
 
     fun dir(c: Context) = File(c.filesDir, "models")
     fun file(c: Context) = File(dir(c), FILE)
@@ -133,23 +137,66 @@ object LocalModel {
                actions: Boolean = false): String? =
         raw(mini, bot, history, user, lang, screen, appLabel, actions)?.let { HumanTouch.humanize(clean(it)) }?.ifBlank { null }
 
-    /** The model's reply as it came (lines kept), or null. */
-    private fun raw(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
-                    actions: Boolean): String? {
-        val e = engine ?: return null
-        if (!e.isInitialized()) return null
+    /** Closes the persistent warm Qwen conversation (e.g. on call end or error). */
+    fun resetSession() {
+        synchronized(sessionLock) {
+            try { warmConv?.close() } catch (_: Exception) { }
+            warmConv = null
+            warmTracker.onReset()
+        }
+    }
+
+    /**
+     * Pre-warms a persistent LiteRT-LM conversation with the static system prompt so the first
+     * voice turn skips ~300 tokens of system-prompt prefill. Safe to call on a background thread.
+     */
+    fun warmUp(mini: String, bot: String, lang: String, actions: Boolean = true): Boolean {
+        val e = engine ?: return false
+        if (!e.isInitialized()) return false
+        return synchronized(sessionLock) {
+            acquireWarmConversation(e, mini, bot, lang, emptyList(), actions) != null
+        }
+    }
+
+    private fun acquireWarmConversation(
+        e: Engine, mini: String, bot: String, lang: String, history: List<String>, actions: Boolean
+    ): Conversation? {
+        val key = WarmSessionKey(mini, bot, lang, actions)
+        val existing = warmConv
+        if (existing != null && warmTracker.shouldReuse(key)) return existing
+        try { existing?.close() } catch (_: Exception) { }
+        warmConv = null
+        warmTracker.onReset()
         return try {
-            val sys = systemPrompt(mini, bot, lang, screen, appLabel, history, actions)
+            val sys = systemPrompt(mini, bot, lang, screen = null, appLabel = null, history = history, actions = actions)
             val conv = e.createConversation(ConversationConfig(
                 systemInstruction = Contents.of(sys),
                 thinkingConfig = ThinkingConfig(enableThinking = false),
                 maxOutputToken = 160,
             ))
-            try {
-                val msg = conv.sendMessage(user)
-                msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.ifBlank { null }
-            } finally { try { conv.close() } catch (_: Exception) { } }
+            warmConv = conv
+            warmTracker.onOpened(key)
+            conv
         } catch (_: Throwable) { null }
+    }
+
+    /** The model's reply as it came (lines kept), or null. Reuses the warm persistent session to cut prefill lag. */
+    private fun raw(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
+                    actions: Boolean): String? {
+        val e = engine ?: return null
+        if (!e.isInitialized()) return null
+        return synchronized(sessionLock) {
+            val conv = acquireWarmConversation(e, mini, bot, lang, history, actions) ?: return@synchronized null
+            val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel)
+            try {
+                val msg = conv.sendMessage(turnMsg)
+                warmTracker.onTurnCompleted()
+                msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.ifBlank { null }
+            } catch (_: Throwable) {
+                resetSession()
+                null
+            }
+        }
     }
 
     /**
@@ -163,33 +210,35 @@ object LocalModel {
     }
 
     /**
-     * Streaming version of [decide] for the voice call: when the reply is plain talk, [onSpeech] gets each finished
-     * sentence while the model is still writing the rest, so the voice starts early. Action lines (OPEN, BIG, ...)
-     * are held back until complete. [onDone] gets the decision (null if the model failed) on the model's thread.
+     * Streaming version of [decide] for the voice call: reuses the warm persistent session so the system
+     * prompt is prefilled once instead of every turn. Plain talk streams sentence-by-sentence to [onSpeech];
+     * action lines and structured JSON plans (`{...}`) are held back until complete.
      */
     fun decideStream(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
                      onSpeech: (String) -> Unit, onDone: (ModelActions.Decision?, Boolean) -> Unit) {
         val e = engine
         if (e == null || !e.isInitialized()) { onDone(null, false); return }
-        val conv = try {
-            e.createConversation(ConversationConfig(
-                systemInstruction = Contents.of(systemPrompt(mini, bot, lang, screen, appLabel, history, true)),
-                thinkingConfig = ThinkingConfig(enableThinking = false),
-                maxOutputToken = 160,
-            ))
-        } catch (_: Throwable) { onDone(null, false); return }
+        val conv = synchronized(sessionLock) {
+            acquireWarmConversation(e, mini, bot, lang, history, actions = true)
+        }
+        if (conv == null) { onDone(null, false); return }
+        val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel)
         val full = StringBuilder()
         var spokenUpTo = 0
-        var talk: Boolean? = null // null until the first word shows whether this is an action line
-        fun close() { try { conv.close() } catch (_: Exception) { } }
+        var talk: Boolean? = null // null until the first token shows whether this is an action line or JSON plan
         try {
-            conv.sendMessageAsync(user, object : com.google.ai.edge.litertlm.MessageCallback {
+            conv.sendMessageAsync(turnMsg, object : com.google.ai.edge.litertlm.MessageCallback {
                 override fun onMessage(message: com.google.ai.edge.litertlm.Message) {
                     full.append(message.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text })
                     val visible = clean(full.toString())
                     if (talk == null) {
-                        val first = visible.trimStart().split(Regex("[\\s:]+")).firstOrNull()?.uppercase()?.trim('"', '*') ?: ""
-                        if (visible.length >= 12 || visible.contains(' ')) talk = first.isNotEmpty() && first !in ModelActions.KEYWORDS && first != "ACTION"
+                        val trimmed = visible.trimStart()
+                        val first = trimmed.split(Regex("[\\s:]+")).firstOrNull()?.uppercase()?.trim('"', '*') ?: ""
+                        if (trimmed.startsWith("{")) {
+                            talk = false
+                        } else if (visible.length >= 12 || visible.contains(' ')) {
+                            talk = first.isNotEmpty() && first !in ModelActions.KEYWORDS && first != "ACTION"
+                        }
                     }
                     if (talk == true) {
                         // Speak every sentence that is complete (followed by more text).
@@ -202,7 +251,7 @@ object LocalModel {
                     }
                 }
                 override fun onDone() {
-                    close()
+                    synchronized(sessionLock) { warmTracker.onTurnCompleted() }
                     val visible = clean(full.toString())
                     if (talk == true) {
                         val rest = visible.substring(minOf(spokenUpTo, visible.length)).trim()
@@ -213,9 +262,9 @@ object LocalModel {
                         if (d is ModelActions.Decision.Say && d.text.isNotBlank()) { onSpeech(HumanTouch.humanize(d.text)); onDone(d, true) } else onDone(d, false)
                     }
                 }
-                override fun onError(throwable: Throwable) { close(); onDone(null, false) }
+                override fun onError(throwable: Throwable) { resetSession(); onDone(null, false) }
             })
-        } catch (_: Throwable) { close(); onDone(null, false) }
+        } catch (_: Throwable) { resetSession(); onDone(null, false) }
     }
 
     fun systemPrompt(mini: String, bot: String, lang: String, screen: String?, appLabel: String?, history: List<String>,
@@ -315,8 +364,14 @@ object LocalModel {
         return sb.toString()
     }
 
-    /** Formats live accessibility elements compactly, prioritizing interactive items (clickable/editable). */
-    fun compactElements(els: List<UiElement>, max: Int = 25): String {
+    /** Formats live accessibility elements compactly, prioritizing interactive items plus unlabeled spatial icons. */
+    fun compactElements(
+        els: List<UiElement>,
+        max: Int = 25,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        focusedField: RectBox? = null,
+    ): String {
         val prioritized = els.filter { it.clickable || it.editable } + els.filter { !it.clickable && !it.editable }
         val seen = HashSet<String>()
         val items = ArrayList<Pair<String, String>>()
@@ -325,6 +380,20 @@ object LocalModel {
             if (lbl.isEmpty() || !seen.add(lbl.lowercase())) continue
             items.add(e.kind() to lbl)
             if (items.size >= max) break
+        }
+        if (screenW > 0 && screenH > 0 && items.size < max) {
+            val iconNodes = els.mapIndexed { idx, e ->
+                IconNode(
+                    index = idx,
+                    cls = e.cls,
+                    id = e.id,
+                    clickable = e.clickable,
+                    hasLabel = e.text.isNotBlank() || e.desc.isNotBlank() || e.hint.isNotBlank(),
+                    bounds = RectBox(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
+                )
+            }
+            val icons = IconFallback.describeUnlabeled(iconNodes, ScreenBox(screenW, screenH, focusedField), maxIcons = minOf(4, max - items.size))
+            items.addAll(icons)
         }
         return compactItems(items, max)
     }

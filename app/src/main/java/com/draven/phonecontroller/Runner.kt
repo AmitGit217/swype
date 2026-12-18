@@ -232,20 +232,50 @@ class Runner(private val svc: ControllerService, private val task: String, priva
     }
 
     /**
-     * 0.3.12: When a local tap isn't found or doesn't move the screen, glance at the fresh numbered
-     * elements and ask the on-device model for one recovery step (runs through the same safety gates).
+     * Bounded watch-and-act local recovery loop (up to 2 steps): when a tap isn't found or doesn't move
+     * the screen, read fresh labeled elements + unlabeled spatial icons and ask Qwen for recovery steps,
+     * never repeating an already-failed step and honoring safety gates + mid-task stop/redirect.
      */
     private fun replanLocal(failed: Step, reason: String): String? {
         if (!LocalModel.isReady()) return null
-        val compact = LocalModel.compactElements(svc.watch.elements())
-        if (compact.isBlank()) return null
-        val recovery = LocalModel.replan(failed.describe(), reason, compact, act.foregroundAppLabel()) ?: return null
-        val next = recovery.steps.firstOrNull() ?: return null
-        if (next == failed) return null
-        if (next !is Step.Tap && next !is Step.Scroll && next !is Step.Back) return null
-        StepLog.add("  ↻ replanning → " + next.describe())
-        svc.overlay.act(LiveLoop.icon(next), LiveLoop.short(next))
-        return execLocal(next, allowReplan = false)
+        val tried = HashSet<String>().apply { add(failed.describe()) }
+        var lastFailed = failed.describe()
+        var lastReason = reason
+        val dm = svc.resources.displayMetrics
+        for (attempt in 1..2) {
+            checkpoint()
+            val focused = act.focusedInput()?.bounds?.let { RectBox(it.left, it.top, it.right, it.bottom) }
+            val compact = LocalModel.compactElements(
+                els = svc.watch.elements(),
+                screenW = dm.widthPixels,
+                screenH = dm.heightPixels,
+                focusedField = focused,
+            )
+            if (compact.isBlank()) return null
+            val recovery = LocalModel.replan(lastFailed, lastReason, compact, act.foregroundAppLabel()) ?: return null
+            val nextSteps = recovery.steps
+                .filter { it is Step.Tap || it is Step.Scroll || it is Step.Back }
+                .filter { it.describe() !in tried }
+                .take(2)
+            if (nextSteps.isEmpty()) return null
+            var stepErr: String? = null
+            for (next in nextSteps) {
+                checkpoint()
+                tried.add(next.describe())
+                StepLog.add("  ↻ replanning → " + next.describe())
+                svc.overlay.act(LiveLoop.icon(next), LiveLoop.short(next))
+                val err = execLocal(next, allowReplan = false)
+                if (err == CANCELLED) return CANCELLED
+                if (err != null) {
+                    stepErr = err
+                    lastFailed = next.describe()
+                    lastReason = err
+                    break
+                }
+            }
+            if (stepErr == null) return null
+        }
+        return lastReason
     }
 
     private sealed class Sent {

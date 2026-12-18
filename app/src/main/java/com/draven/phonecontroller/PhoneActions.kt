@@ -91,7 +91,93 @@ class PhoneActions(private val svc: ControllerService) {
             if (e.clickable || e.editable) s += 5
             if (s > bestScore) { best = e; bestScore = s }
         }
-        return best
+        if (best != null || editableOnly) return best
+        return findUnlabeledIcon(label, els)
+    }
+
+    /**
+     * Vision & spatial fallback for unlabeled clickable icons (e.g. ImageButton with blank text/desc)
+     * and Qwen spatial coordinate tags (`@91%,7%`). On Android 11+ (API 30+), uses on-device
+     * AccessibilityService.takeScreenshot to score visual contrast when multiple unlabeled icons compete.
+     */
+    private fun findUnlabeledIcon(label: String, els: List<UiElement>): UiElement? {
+        val dm = svc.resources.displayMetrics
+        if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return null
+        val focused = focusedInput()?.bounds?.let { RectBox(it.left, it.top, it.right, it.bottom) }
+        val screen = ScreenBox(dm.widthPixels, dm.heightPixels, focused)
+        val nodes = els.mapIndexed { idx, e ->
+            IconNode(
+                index = idx,
+                cls = e.cls,
+                id = e.id,
+                clickable = e.clickable,
+                hasLabel = e.text.isNotBlank() || e.desc.isNotBlank() || e.hint.isNotBlank(),
+                bounds = RectBox(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
+            )
+        }
+        val unlabeledCount = nodes.count { IconFallback.isUnlabeledIcon(it, screen) }
+        val bmp = if (unlabeledCount > 1 && IconFallback.parseCoordTag(label) == null) captureScreenBitmap() else null
+        try {
+            val hit = IconFallback.findUnlabeled(
+                query = label,
+                nodes = nodes,
+                screen = screen,
+                visualScore = if (bmp != null) { n -> visualSaliencyScore(bmp, n.bounds) } else null,
+            )
+            return hit?.let { els.getOrNull(it.index) }
+        } finally {
+            try { bmp?.recycle() } catch (_: Throwable) { }
+        }
+    }
+
+    /** Non-blocking on-device screenshot capture on API 30+ (Samsung S23+ Android 14). Returns null on older APIs or timeout. */
+    private fun captureScreenBitmap(): android.graphics.Bitmap? {
+        if (android.os.Build.VERSION.SDK_INT < 30) return null
+        return try {
+            val latch = CountDownLatch(1)
+            var out: android.graphics.Bitmap? = null
+            svc.takeScreenshot(
+                android.view.Display.DEFAULT_DISPLAY,
+                svc.mainExecutor,
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                        try {
+                            val hw = android.graphics.Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                            out = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                            hw?.recycle()
+                        } catch (_: Throwable) { } finally {
+                            try { result.hardwareBuffer.close() } catch (_: Throwable) { }
+                            latch.countDown()
+                        }
+                    }
+                    override fun onFailure(errorCode: Int) { latch.countDown() }
+                }
+            )
+            latch.await(400, TimeUnit.MILLISECONDS)
+            out
+        } catch (_: Throwable) { null }
+    }
+
+    /** Samples an 8x8 grayscale grid inside [b] and scores whether it contains a visible icon (0 or 80). */
+    private fun visualSaliencyScore(bmp: android.graphics.Bitmap, b: RectBox): Int {
+        val left = b.left.coerceIn(0, bmp.width - 1)
+        val top = b.top.coerceIn(0, bmp.height - 1)
+        val right = b.right.coerceIn(left + 1, bmp.width)
+        val bottom = b.bottom.coerceIn(top + 1, bmp.height)
+        val samples = IntArray(64)
+        var k = 0
+        for (gy in 0 until 8) {
+            val py = (top + ((bottom - top) * (gy + 0.5f) / 8f).toInt()).coerceIn(top, bottom - 1)
+            for (gx in 0 until 8) {
+                val px = (left + ((right - left) * (gx + 0.5f) / 8f).toInt()).coerceIn(left, right - 1)
+                val c = bmp.getPixel(px, py)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val bl = c and 0xFF
+                samples[k++] = (r * 299 + g * 587 + bl * 114) / 1000
+            }
+        }
+        return if (IconFallback.hasVisualContent(samples)) 80 else 0
     }
 
     fun click(e: UiElement): Boolean {

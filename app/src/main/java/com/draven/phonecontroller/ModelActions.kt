@@ -1,5 +1,8 @@
 package com.draven.phonecontroller
 
+import org.json.JSONArray
+import org.json.JSONObject
+
 /**
  * Reads the on-device model's reply deterministically. The model answers either a short spoken reply or exactly
  * one action line:
@@ -56,9 +59,12 @@ object ModelActions {
     private val DOWN = setOf("", "DOWN", "ABAJO", "DOWNWARDS", "HACIA ABAJO")
     private val UP = setOf("UP", "ARRIBA", "UPWARDS", "HACIA ARRIBA")
 
-    /** Parses the model's raw output (thinking blocks, extra lines and quotes allowed). */
+    const val MAX_PLAN_STEPS = 6
+
+    /** Parses the model's raw output (thinking blocks, structured JSON multi-step plans, extra lines and quotes allowed). */
     fun parse(raw: String): Decision {
         val text = cleanAll(raw)
+        parseJson(text)?.let { return it }
         val lines = text.split('\n').map { cleanLine(it) }.filter { it.isNotBlank() }
         for (line in lines) {
             val kw = keywordOf(line) ?: continue
@@ -66,6 +72,100 @@ object ModelActions {
         }
         val say = lines.joinToString(" ").replace(Regex("\\s+"), " ").trim()
         return Decision.Say(say)
+    }
+
+    /**
+     * Schema-validated parser for structured multi-step JSON plans from Qwen3-1.7B:
+     *   {"steps": [{"action":"open","app":"WhatsApp"}, {"action":"tap","label":"Ana"}, {"action":"type","text":"hola"}]}
+     *   {"steps": ["OPEN WhatsApp", "TAP Ana"]}
+     *   {"action": "screen"} | {"action": "big", "task": "..."} | {"say": "..."}
+     * Rejects malformed objects, unknown actions, empty args, or plans exceeding [MAX_PLAN_STEPS].
+     */
+    fun parseJson(text: String): Decision? {
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val obj = try { JSONObject(text.substring(start, end + 1)) } catch (_: Throwable) { return null }
+
+        if (obj.has("steps")) {
+            val arr = obj.optJSONArray("steps") ?: return null
+            if (arr.length() == 0 || arr.length() > MAX_PLAN_STEPS) return null
+            val steps = ArrayList<Step>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i) ?: return null
+                when (item) {
+                    is JSONObject -> {
+                        val s = parseStepObject(item) ?: return null
+                        steps.addAll(s)
+                    }
+                    is String -> {
+                        val cleaned = cleanLine(item)
+                        val kw = keywordOf(cleaned) ?: return null
+                        val d = decide(kw.first, kw.second, cleaned) as? Decision.Act ?: return null
+                        steps.addAll(d.steps)
+                    }
+                    else -> return null
+                }
+                if (steps.size > MAX_PLAN_STEPS) return null
+            }
+            return if (steps.isEmpty()) null else act(steps)
+        }
+
+        if (obj.has("action")) {
+            val a = obj.optString("action", "").trim().lowercase()
+            return when (a) {
+                "screen" -> Decision.Screen
+                "big" -> Decision.Big(obj.optString("task", "").trim())
+                else -> parseStepObject(obj)?.let { act(it) }
+            }
+        }
+        if (obj.has("say")) {
+            val s = obj.optString("say", "").trim()
+            return if (s.isNotEmpty()) Decision.Say(s) else null
+        }
+        return null
+    }
+
+    private fun parseStepObject(o: JSONObject): List<Step>? {
+        val action = o.optString("action", "").trim().lowercase().replace('-', '_')
+        return when (action) {
+            "open" -> {
+                val app = arg(o.optString("app", o.optString("target", "")))
+                if (app.isEmpty() || app.split(' ').size > 4) null else listOf(Step.Open(PhoneCommands.openName(app)))
+            }
+            "tap", "click" -> {
+                val label = arg(o.optString("label", o.optString("target", "")))
+                if (label.isEmpty() || label.split(' ').size > 8) null else listOf(Step.Tap(label))
+            }
+            "type" -> {
+                val t = o.optString("text", "").trim()
+                val into = o.optString("into", "").trim().ifEmpty { null }
+                if (t.isEmpty()) null else listOf(Step.Type(t, into))
+            }
+            "scroll" -> {
+                val dir = o.optString("direction", "down").trim().uppercase()
+                listOf(Step.Scroll(dir !in UP))
+            }
+            "open_scroll" -> {
+                val app = arg(o.optString("app", ""))
+                val dir = o.optString("direction", "down").trim().uppercase()
+                if (app.isEmpty() || app.split(' ').size > 4) null else listOf(Step.Open(PhoneCommands.openName(app)), Step.Scroll(dir !in UP))
+            }
+            "search" -> {
+                val q = arg(o.optString("query", o.optString("text", "")))
+                val app = arg(o.optString("app", ""))
+                if (q.isEmpty()) null
+                else if (app.isEmpty() || PhoneCommands.isBrowser(app)) listOf(Step.Search(q, PhoneCommands.canonicalApp(app) == "Chrome"))
+                else listOf(Step.Search(q, false, PhoneCommands.searchApp(app)))
+            }
+            "back" -> listOf(Step.Back)
+            "home" -> listOf(Step.Home)
+            "wait" -> {
+                val sec = o.optInt("seconds", 1).coerceIn(1, 10)
+                listOf(Step.Wait(sec))
+            }
+            else -> null
+        }
     }
 
     private fun decide(kw: String, rest: String, line: String): Decision? {

@@ -70,4 +70,25 @@ class ModelActionsTest {
         assertEquals(Decision.Say(""), ModelActions.parse(""))
         assertTrue(ModelActions.parse("Home is where the heart is.") is Decision.Say)
     }
+
+    @Test fun parsesStructuredMultiStepJsonPlans() {
+        val json = """{"steps":[{"action":"open","app":"WhatsApp"},{"action":"tap","label":"Ana"},{"action":"type","text":"hola"}]}"""
+        val a = act(json)
+        assertEquals(listOf(Step.Open("WhatsApp"), Step.Tap("Ana"), Step.Type("hola", null)), a.steps)
+
+        val strSteps = act("""<think>plan it</think>{"steps":["OPEN YouTube","SEARCH flamenco IN YouTube"]}""")
+        assertEquals(listOf(Step.Open("YouTube"), Step.Search("flamenco", false, "YouTube")), strSteps.steps)
+
+        assertEquals(Decision.Screen, ModelActions.parse("""{"action":"screen"}"""))
+        assertEquals(Decision.Big("book a table"), ModelActions.parse("""{"action":"big","task":"book a table"}"""))
+        assertEquals(Decision.Say("All set."), ModelActions.parse("""{"say":"All set."}"""))
+
+        val coordTap = act("""{"steps":[{"action":"tap","label":"@91%,7%"}]}""")
+        assertEquals(listOf(Step.Tap("@91%,7%")), coordTap.steps)
+
+        // Malformed or oversized (> 6 steps) JSON is rejected instead of running garbage
+        val tooMany = """{"steps":["BACK","BACK","BACK","BACK","BACK","BACK","BACK"]}"""
+        assertTrue(ModelActions.parseJson(tooMany) == null)
+        assertTrue(ModelActions.parseJson("""{"steps":[{"action":"delete_everything"}]}""") == null)
+    }
 }
