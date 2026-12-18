@@ -38,13 +38,31 @@ class ScreenWatch(private val svc: ControllerService) {
     }
 
     private fun walk(root: AccessibilityNodeInfo, act: PhoneActions, out: ArrayList<UiElement>, limit: Int) {
+        val dm = svc.resources.displayMetrics
+        val sw = dm.widthPixels
+        val sh = dm.heightPixels
         fun w(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || depth > 45 || out.size >= limit) return
+            if (n == null || depth > AccessibilityTree.MAX_WALK_DEPTH || out.size >= limit) return
             if (n.isVisibleToUser) {
-                val hasText = !n.text.isNullOrBlank() || !n.contentDescription.isNullOrBlank()
-                if (hasText || n.isClickable || n.isEditable || n.isScrollable) out.add(act.toElement(n))
+                val el = act.toElement(n)
+                val keep = AccessibilityTree.isInterestingNode(
+                    text = el.text, desc = el.desc, hint = el.hint,
+                    tooltip = el.tooltip, stateDesc = el.stateDesc,
+                    clickable = el.clickable, editable = el.editable,
+                    scrollable = el.scrollable, hasClickAction = el.clickable,
+                )
+                if (keep && AccessibilityTree.isBoundsVisibleOnScreen(
+                        RectBox(el.bounds.left, el.bounds.top, el.bounds.right, el.bounds.bottom),
+                        sw, sh, el.scrollable
+                    )) {
+                    out.add(el)
+                }
             }
-            for (i in 0 until n.childCount) w(n.getChild(i), depth + 1)
+            val count = try { n.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { n.getChild(i) } catch (_: Exception) { null }
+                w(child, depth + 1)
+            }
         }
         w(root, 0)
     }

@@ -55,7 +55,9 @@ class DirectActions(private val svc: ControllerService) {
         when (a.action) {
             "tap", "long_press" -> {
                 val els = act.snapshot()
-                val e = target(a, els)
+                val e = target(a, els) ?: if (a.index == null && a.label != null && IconFallback.parseCoordTag(a.label) == null) {
+                    act.findWithScroll(a.label, maxScrolls = 2)
+                } else null
                 if (e == null && (a.x == null || a.y == null)) return "can't see that element now (screen changed?)"
                 if (e != null) {
                     Safety.riskReason(e.safetyText())?.let { r -> if (!confirm("Tap \"" + e.label().take(40) + "\"? " + r)) return "cancelled by you" }

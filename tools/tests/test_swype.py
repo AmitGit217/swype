@@ -728,3 +728,76 @@ class McpBridge(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ZeroSetupMcp(unittest.TestCase):
+    def test_extract_pair_link_from_forwarded_note(self):
+        link = "swype://pair?t=0123456789abcdef0123456789abcdef&from=phone"
+        self.assertEqual(link, swype.extract_pair_link(link))
+        note = "Tap to connect my phone to Swype:\n" + link + "\nSent from Swype"
+        self.assertEqual(link, swype.extract_pair_link(note))
+        md = "[Connect phone](" + link + ")"
+        self.assertEqual(link, swype.extract_pair_link(md))
+
+    def test_infer_bot_name_expanded_clients(self):
+        self.assertEqual("Windsurf", swype.infer_bot_name("windsurf-ide"))
+        self.assertEqual("Gemini", swype.infer_bot_name("gemini-cli"))
+        self.assertEqual("Grok", swype.infer_bot_name("grok-bot"))
+        self.assertEqual("Cline", swype.infer_bot_name("cline-vscode"))
+        self.assertEqual("OpenClaw", swype.infer_bot_name("openclaw-agent"))
+
+    def test_mcp_config_snippet(self):
+        cfg = swype.mcp_config_snippet("claude")
+        self.assertIn("mcpServers", cfg)
+        self.assertEqual("python3", cfg["mcpServers"]["swype"]["command"])
+        self.assertEqual("mcp", cfg["mcpServers"]["swype"]["args"][-1])
+
+    def test_mcp_pair_status_and_unpaired_guidance(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home)
+            env.pop("SWYPE_PAIR_CODE", None)
+            msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "windsurf-ide"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "swype_pair_status", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "swype_ping", "arguments": {}}},
+            ]
+            p = subprocess.run([sys.executable, TOOL, "mcp", "--no-tunnel"],
+                               input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, p.returncode, p.stderr)
+            out = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+            st = json.loads(out[1]["result"]["content"][0]["text"])
+            self.assertFalse(st["paired"])
+            self.assertEqual("Windsurf", st["bot"])
+            self.assertTrue(out[2]["result"]["isError"])
+            self.assertIn("swype_pair_link", out[2]["result"]["content"][0]["text"])
+
+    def test_mcp_escalations_roundtrip(self):
+        srv = fake_relay.start()
+        relay = "http://127.0.0.1:%d" % srv.server_address[1]
+        tmp_home = tempfile.TemporaryDirectory()
+        env = dict(os.environ, HOME=tmp_home.name, SWYPE_PAIR_CODE=CODE, SWYPE_RELAY=relay,
+                   SWYPE_SESSION_SOCK=os.path.join(tempfile.gettempdir(), "swype-esc-%d.sock" % os.getpid()))
+        env.pop("SWYPE_BOT_NAME", None)
+        phone = subprocess.Popen([sys.executable, TOOL, "sim-phone", "--seconds", "20"], env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            phone.stdout.readline()
+            time.sleep(0.3)
+            msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "claude-desktop"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "swype_escalations", "arguments": {"claim": True, "include_screen": True}}},
+            ]
+            p = subprocess.run([sys.executable, TOOL, "mcp", "--no-tunnel"],
+                               input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                               env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, p.returncode, p.stderr)
+            out = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+            self.assertFalse(out[1]["result"]["isError"], out[1])
+            esc = json.loads(out[1]["result"]["content"][0]["text"])
+            self.assertEqual("Claude", esc["bot"])
+            self.assertIn("escalations", esc)
+            self.assertIn("screen", esc)
+        finally:
+            phone.kill()
+            srv.shutdown()

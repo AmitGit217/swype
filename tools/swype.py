@@ -129,6 +129,17 @@ _KNOWN_CLIENTS = (
     ("cline", "Cline"),
     ("codex", "Codex"),
     ("draven", "Draven"),
+    ("windsurf", "Windsurf"),
+    ("cline", "Cline"),
+    ("roo", "Roo"),
+    ("goose", "Goose"),
+    ("gemini", "Gemini"),
+    ("grok", "Grok"),
+    ("openclaw", "OpenClaw"),
+    ("continue", "Continue"),
+    ("zed", "Zed"),
+    ("perplexity", "Perplexity"),
+    ("copilot", "Copilot"),
 )
 _GENERIC_CLIENTS = {"mcp", "client", "mcp-client", "unknown", "test", "inspector"}
 
@@ -187,6 +198,52 @@ def load_conf():
     if not code:
         sys.exit("No pair code. Run: swype.py pair   (then paste the code from Swype)")
     return code, (relay or DEFAULT_RELAY).rstrip("/")
+
+
+def is_paired():
+    if os.environ.get("SWYPE_PAIR_CODE", "").strip():
+        return True
+    if not os.path.exists(CONF):
+        return False
+    try:
+        with open(CONF) as f:
+            return bool(str(json.load(f).get("code", "")).strip())
+    except (OSError, ValueError):
+        return False
+
+
+def pair_status(pending=None):
+    relay = os.environ.get("SWYPE_RELAY", "").strip()
+    if not relay and os.path.exists(CONF):
+        try:
+            with open(CONF) as f:
+                relay = str(json.load(f).get("relay", "")).strip()
+        except (OSError, ValueError):
+            relay = ""
+    out = {
+        "paired": is_paired(),
+        "bot": bot_name() or "",
+        "relay": (relay or DEFAULT_RELAY).rstrip("/"),
+    }
+    if pending is not None:
+        out["pairing_in_progress"] = bool(pending.get("active"))
+    return out
+
+
+def extract_pair_link(text):
+    """Extracts a swype://pair?... deep link from a bare URL, forwarded note, or Markdown link."""
+    raw = str(text or "").strip()
+    m = re.search(r"""swype://pair\?[^\s"'<>()\[\]]+""", raw, re.IGNORECASE)
+    return m.group(0) if m else raw.strip('"').strip("'")
+
+
+def mcp_config_snippet(client="generic", script_path=None):
+    """Builds a zero-setup MCP client config snippet for any AI (Claude Desktop, Cursor, ChatGPT, etc.)."""
+    tool_path = os.path.abspath(script_path or __file__)
+    entry = {"command": "python3", "args": [tool_path, "mcp"]}
+    if client in ("claude", "cursor", "windsurf", "generic"):
+        return {"mcpServers": {"swype": entry}}
+    return {"servers": {"swype": entry}}
 
 
 def post(relay, topic, body):
@@ -1200,7 +1257,7 @@ def join_pairing(link, bot="", relay="", wait=60, save=True):
     """Agent side of a link the PHONE made ("Send to your agent", from=phone): send our key, wait for the
     phone's, derive and save the same pair code. The code is never printed or sent. Returns it, or None."""
     from cryptography.hazmat.primitives.asymmetric import ec
-    q = urllib.parse.parse_qs(urllib.parse.urlsplit(link.strip().strip('"')).query)
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(extract_pair_link(link)).query)
     token = (q.get("t") or [""])[0]
     if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
         raise SystemExit("not a Swype link from the phone")
@@ -1362,8 +1419,14 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
     {"name": "swype_mini_claim", "description": "Take the tasks the small on-phone version of you kept for you (so they are not pushed again). Omit ids to take all.",
      "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}}},
-    {"name": "swype_pair_join", "description": "Pair a NEW phone from the note the person forwarded from Swype ('Send to your agent', a swype://pair?...&from=phone link). Saves the pairing; the code is never shown. Not needed for a phone that is already paired.",
+    {"name": "swype_pair_join", "description": "Pair a NEW phone from the note the person forwarded from Swype ('Send to your agent', a swype://pair?...&from=phone link). Accepts either the bare link or the whole forwarded note. Saves the pairing; the code is never shown. Not needed for a phone that is already paired.",
      "inputSchema": {"type": "object", "properties": {"link": {"type": "string"}}, "required": ["link"]}},
+    {"name": "swype_pair_status", "description": "Check zero-setup pairing status (whether a phone is paired, detected AI name, relay URL, and whether a QR/deep-link handshake is currently waiting).",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "swype_escalations", "description": "Pick up tasks that the small on-phone Mini AI escalated to the full AI. Returns pending escalated tasks plus optional current screen snapshot and optionally claims them in one call.",
+     "inputSchema": {"type": "object", "properties": {
+         "claim": {"type": "boolean", "default": False, "description": "If true, claim the returned escalated tasks so they are not pushed again."},
+         "include_screen": {"type": "boolean", "default": True, "description": "If true, also include the latest screen snapshot for immediate context."}}}},
 ]
 
 MINI_TOOLS = {"swype_mini": "mini", "swype_mini_handoff": "handoff", "swype_mini_teach": "teach", "swype_mini_forget": "forget",
@@ -1371,7 +1434,7 @@ MINI_TOOLS = {"swype_mini": "mini", "swype_mini_handoff": "handoff", "swype_mini
 
 
 def mcp(tunnel=True):
-    live, stream = {"obj": None}, {"obj": None}
+    live, stream, pending_pair = {"obj": None}, {"obj": None}, {"active": False}
 
     def L():
         if live["obj"] is None:
@@ -1390,10 +1453,15 @@ def mcp(tunnel=True):
                 os.close(fd)
             png = write_qr_png(link, png)
 
+            pending_pair["active"] = True
+
             def finish():
-                if await_pairing(token, bot, relay) and live["obj"]:
-                    live["obj"].close()
-                    live["obj"] = None
+                try:
+                    if await_pairing(token, bot, relay) and live["obj"]:
+                        live["obj"].close()
+                        live["obj"] = None
+                finally:
+                    pending_pair["active"] = False
             threading.Thread(target=finish, daemon=True).start()
             return {"ok": True, "result": {"link": link, "qr_png": png, "qr_text": qr_text(qr_matrix(link)[0]), "expires_in_seconds": 600,
                                             "instructions": "Show the QR to the user or send the link; they scan it with the phone camera or tap it; Swype pairs by itself",
@@ -1447,7 +1515,36 @@ def mcp(tunnel=True):
             if code and live["obj"]:
                 live["obj"].close()
                 live["obj"] = None
-            return {"ok": bool(code), "result": {"paired": bool(code)}} if code else {"ok": False, "error": "the phone did not answer in 60 s (is Swype open?)"}
+            return {"ok": bool(code), "result": {"paired": bool(code), "bot": bot_name() or ""}} if code else {"ok": False, "error": "the phone did not answer in 60 s (is Swype open?)"}
+        if name == "swype_pair_status":
+            return {"ok": True, "result": pair_status(pending_pair)}
+        if name == "swype_escalations":
+            lv = L()
+            m = lv.request("mini")
+            if not m.get("ok"):
+                return m
+            mini_res = m.get("result") or {}
+            kept = mini_res.get("kept") or mini_res.get("escalated") or []
+            claimed_count = 0
+            if a.get("claim") and kept:
+                ids = [t.get("id") for t in kept if isinstance(t, dict) and t.get("id")]
+                cl = lv.request("claim", {"ids": ids} if ids else {})
+                if cl.get("ok"):
+                    claimed_count = (cl.get("result") or {}).get("claimed", len(ids) or len(kept))
+            out = {
+                "bot": bot_name() or "",
+                "count": len(kept),
+                "escalations": kept,
+                "claimed": claimed_count,
+            }
+            if a.get("include_screen", True):
+                if lv.watching:
+                    out["screen"] = lv.mirror.as_dict()
+                else:
+                    obs = lv.request("observe")
+                    if obs.get("ok"):
+                        out["screen"] = obs.get("result")
+            return {"ok": True, "result": out}
         return {"ok": False, "error": "unknown tool"}
 
     for line in sys.stdin:
@@ -1474,7 +1571,10 @@ def mcp(tunnel=True):
             try:
                 r = tool(p.get("name"), p.get("arguments") or {})
             except SystemExit as e:
-                r = {"ok": False, "error": str(e)}
+                err_msg = str(e)
+                if "No pair code" in err_msg:
+                    err_msg = "Not paired yet. Call swype_pair_link to show a 1-tap swype:// QR code, or swype_pair_join with a link from the phone."
+                r = {"ok": False, "error": err_msg}
             except Exception as e:
                 r = {"ok": False, "error": "relay error: %s" % (e.__class__.__name__,)}
             res = {"content": [{"type": "text", "text": json.dumps(r.get("result", r), ensure_ascii=False)}], "isError": not r.get("ok")}
@@ -1503,7 +1603,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["pair", "pair-link", "ping", "observe", "run", "status", "stop", "mcp", "session",
                                     "screen", "events", "act", "watch", "unwatch", "wake-name", "sim-phone",
-                                    "mini", "handoff", "teach", "pair-join", "qr"])
+                                    "mini", "handoff", "teach", "pair-join", "qr", "mcp-config"])
     ap.add_argument("rest", nargs="*")
     ap.add_argument("--wait", type=float, default=0)
     ap.add_argument("--relay", default="")
@@ -1548,6 +1648,10 @@ def main():
         sys.exit(0 if code else 1)
     if a.cmd == "mcp":
         return mcp(tunnel=not a.no_tunnel)
+    if a.cmd == "mcp-config":
+        client = a.rest[0] if a.rest else "generic"
+        print(json.dumps(mcp_config_snippet(client), indent=2))
+        return
     if a.cmd == "session":
         return serve_session(tunnel=not a.no_tunnel)
     if a.cmd == "sim-phone":

@@ -15,10 +15,11 @@ import java.util.concurrent.TimeUnit
 class UiElement(
     val node: AccessibilityNodeInfo, val text: String, val desc: String, val hint: String, val id: String,
     val cls: String, val clickable: Boolean, val editable: Boolean, val scrollable: Boolean,
-    val password: Boolean, val bounds: Rect
+    val password: Boolean, val bounds: Rect,
+    val tooltip: String = "", val stateDesc: String = "",
 ) {
-    fun label(): String = listOf(text, desc, hint).firstOrNull { it.isNotBlank() } ?: id.substringAfterLast('/')
-    fun safetyText(): String = listOf(text, desc, hint, id.substringAfterLast('/')).filter { it.isNotBlank() }.joinToString(" ")
+    fun label(): String = AccessibilityTree.extractBestLabel(text, desc, hint, tooltip, stateDesc, id)
+    fun safetyText(): String = listOf(text, desc, tooltip, hint, stateDesc, id.substringAfterLast('/')).filter { it.isNotBlank() }.joinToString(" ")
     fun kind(): String = when {
         editable -> "field"
         cls.endsWith("Button") || cls.endsWith("ImageButton") -> "button"
@@ -46,23 +47,52 @@ class PhoneActions(private val svc: ControllerService) {
     fun toElement(n: AccessibilityNodeInfo): UiElement {
         val r = Rect()
         n.getBoundsInScreen(r)
+        val tooltip = (if (android.os.Build.VERSION.SDK_INT >= 28) n.tooltipText?.toString()?.trim() else null) ?: ""
+        val stateDesc = (if (android.os.Build.VERSION.SDK_INT >= 30) n.stateDescription?.toString()?.trim() else null) ?: ""
+        val hasClickAction = n.isClickable || try {
+            n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+        } catch (_: Exception) { false }
+        val hasScrollAction = n.isScrollable || try {
+            n.actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            }
+        } catch (_: Exception) { false }
         return UiElement(
             n, n.text?.toString()?.trim() ?: "", n.contentDescription?.toString()?.trim() ?: "",
             (if (android.os.Build.VERSION.SDK_INT >= 26) n.hintText?.toString()?.trim() else null) ?: "",
             n.viewIdResourceName ?: "", n.className?.toString() ?: "",
-            n.isClickable, n.isEditable, n.isScrollable, n.isPassword, r
+            hasClickAction, n.isEditable, hasScrollAction, n.isPassword, r,
+            tooltip = tooltip, stateDesc = stateDesc,
         )
     }
 
-    fun snapshot(limit: Int = 300): List<UiElement> {
+    fun snapshot(limit: Int = AccessibilityTree.MAX_ELEMENTS): List<UiElement> {
         val out = ArrayList<UiElement>()
+        val dm = svc.resources.displayMetrics
+        val sw = dm.widthPixels
+        val sh = dm.heightPixels
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || depth > 45 || out.size >= limit) return
+            if (n == null || depth > AccessibilityTree.MAX_WALK_DEPTH || out.size >= limit) return
             if (n.isVisibleToUser) {
-                val hasText = !n.text.isNullOrBlank() || !n.contentDescription.isNullOrBlank()
-                if (hasText || n.isClickable || n.isEditable || n.isScrollable) out.add(toElement(n))
+                val el = toElement(n)
+                val keep = AccessibilityTree.isInterestingNode(
+                    text = el.text, desc = el.desc, hint = el.hint,
+                    tooltip = el.tooltip, stateDesc = el.stateDesc,
+                    clickable = el.clickable, editable = el.editable,
+                    scrollable = el.scrollable, hasClickAction = el.clickable,
+                )
+                if (keep && AccessibilityTree.isBoundsVisibleOnScreen(
+                        RectBox(el.bounds.left, el.bounds.top, el.bounds.right, el.bounds.bottom),
+                        sw, sh, el.scrollable
+                    )) {
+                    out.add(el)
+                }
             }
-            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+            val count = try { n.childCount } catch (_: Exception) { 0 }
+            for (i in 0 until count) {
+                val child = try { n.getChild(i) } catch (_: Exception) { null }
+                walk(child, depth + 1)
+            }
         }
         roots().forEach { walk(it, 0) }
         return out
@@ -77,7 +107,7 @@ class PhoneActions(private val svc: ControllerService) {
         for (e in els) {
             if (editableOnly && !e.editable) continue
             var s = 0
-            for (c in listOf(e.text, e.desc, e.hint).map { it.lowercase() }.filter { it.isNotEmpty() }) {
+            for (c in listOf(e.text, e.desc, e.tooltip, e.hint, e.stateDesc).map { it.lowercase() }.filter { it.isNotEmpty() }) {
                 s = maxOf(s, when {
                     c == q -> 100
                     c.startsWith(q) -> 60
@@ -111,7 +141,7 @@ class PhoneActions(private val svc: ControllerService) {
                 cls = e.cls,
                 id = e.id,
                 clickable = e.clickable,
-                hasLabel = e.text.isNotBlank() || e.desc.isNotBlank() || e.hint.isNotBlank(),
+                hasLabel = e.text.isNotBlank() || e.desc.isNotBlank() || e.tooltip.isNotBlank() || e.hint.isNotBlank(),
                 bounds = RectBox(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
             )
         }
@@ -158,18 +188,24 @@ class PhoneActions(private val svc: ControllerService) {
         } catch (_: Throwable) { null }
     }
 
-    /** Samples an 8x8 grayscale grid inside [b] and scores whether it contains a visible icon (0 or 80). */
+    /**
+     * Samples an inset 12x12 grayscale crop inside [b] (10% inset to avoid button border noise)
+     * and returns a continuous 0..100 visual saliency score via [IconFallback.cropSaliencyScore].
+     */
     private fun visualSaliencyScore(bmp: android.graphics.Bitmap, b: RectBox): Int {
-        val left = b.left.coerceIn(0, bmp.width - 1)
-        val top = b.top.coerceIn(0, bmp.height - 1)
-        val right = b.right.coerceIn(left + 1, bmp.width)
-        val bottom = b.bottom.coerceIn(top + 1, bmp.height)
-        val samples = IntArray(64)
+        val padX = (b.width * 0.10f).toInt()
+        val padY = (b.height * 0.10f).toInt()
+        val left = (b.left + padX).coerceIn(0, bmp.width - 1)
+        val top = (b.top + padY).coerceIn(0, bmp.height - 1)
+        val right = (b.right - padX).coerceIn(left + 1, bmp.width)
+        val bottom = (b.bottom - padY).coerceIn(top + 1, bmp.height)
+        val gridSize = 12
+        val samples = IntArray(gridSize * gridSize)
         var k = 0
-        for (gy in 0 until 8) {
-            val py = (top + ((bottom - top) * (gy + 0.5f) / 8f).toInt()).coerceIn(top, bottom - 1)
-            for (gx in 0 until 8) {
-                val px = (left + ((right - left) * (gx + 0.5f) / 8f).toInt()).coerceIn(left, right - 1)
+        for (gy in 0 until gridSize) {
+            val py = (top + ((bottom - top) * (gy + 0.5f) / gridSize).toInt()).coerceIn(top, bottom - 1)
+            for (gx in 0 until gridSize) {
+                val px = (left + ((right - left) * (gx + 0.5f) / gridSize).toInt()).coerceIn(left, right - 1)
                 val c = bmp.getPixel(px, py)
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
@@ -177,7 +213,34 @@ class PhoneActions(private val svc: ControllerService) {
                 samples[k++] = (r * 299 + g * 587 + bl * 114) / 1000
             }
         }
-        return if (IconFallback.hasVisualContent(samples)) 80 else 0
+        return IconFallback.cropSaliencyScore(samples, gridSize, gridSize)
+    }
+
+    /**
+     * Finds [label] on the current screen, scrolling down up to [maxScrolls] times if it is below the fold.
+     * Stops early when the visible screen labels stop changing (reached the bottom of the list).
+     */
+    fun findWithScroll(
+        label: String,
+        maxScrolls: Int = 3,
+        editableOnly: Boolean = false,
+        stop: () -> Boolean = { false },
+    ): UiElement? {
+        var els = snapshot()
+        find(label, els, editableOnly)?.let { return it }
+        if (els.none { it.scrollable }) return null
+        var attempt = 0
+        while (attempt < maxScrolls && !stop()) {
+            val beforeLabels = els.map { it.label() }.filter { it.isNotBlank() }
+            if (!scroll(down = true)) break
+            Thread.sleep(380)
+            els = snapshot()
+            find(label, els, editableOnly)?.let { return it }
+            attempt++
+            val afterLabels = els.map { it.label() }.filter { it.isNotBlank() }
+            if (!AccessibilityTree.shouldContinueScroll(beforeLabels, afterLabels, attempt, maxScrolls)) break
+        }
+        return null
     }
 
     fun click(e: UiElement): Boolean {
@@ -445,9 +508,24 @@ class PhoneActions(private val svc: ControllerService) {
 
     fun describeForModel(els: List<UiElement>): String {
         val sb = StringBuilder()
+        val dm = svc.resources.displayMetrics
+        val focused = focusedInput()?.bounds?.let { RectBox(it.left, it.top, it.right, it.bottom) }
+        val screen = if (dm.widthPixels > 0 && dm.heightPixels > 0) ScreenBox(dm.widthPixels, dm.heightPixels, focused) else null
+        val iconNodes = if (screen != null) els.mapIndexed { idx, e ->
+            IconNode(
+                index = idx, cls = e.cls, id = e.id, clickable = e.clickable,
+                hasLabel = e.text.isNotBlank() || e.desc.isNotBlank() || e.tooltip.isNotBlank() || e.hint.isNotBlank(),
+                bounds = RectBox(e.bounds.left, e.bounds.top, e.bounds.right, e.bounds.bottom),
+            )
+        } else emptyList()
+        val bars = if (screen != null) IconFallback.detectIconBars(iconNodes, screen) else emptyMap()
         els.take(150).forEachIndexed { i, e ->
+            val rawLabel = if (e.password) "(password field)" else e.label().take(80)
+            val displayLabel = if (rawLabel.isBlank() && screen != null && i < iconNodes.size && IconFallback.isUnlabeledIcon(iconNodes[i], screen)) {
+                "icon: " + IconFallback.regionTag(iconNodes[i].bounds, screen, bars[i])
+            } else rawLabel
             sb.append('[').append(i).append("] ").append(e.kind()).append(' ')
-            sb.append('"').append(if (e.password) "(password field)" else e.label().take(80)).append('"')
+            sb.append('"').append(displayLabel).append('"')
             if (e.editable && e.hint.isNotBlank() && e.hint != e.label()) sb.append(" hint=\"").append(e.hint.take(40)).append('"')
             if (e.scrollable) sb.append(" scrollable")
             sb.append('\n')

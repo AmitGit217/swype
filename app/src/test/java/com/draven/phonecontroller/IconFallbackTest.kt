@@ -83,4 +83,52 @@ class IconFallbackTest {
         )
         assertEquals(1, hit?.index)
     }
+
+    @Test fun detectsBottomNavIconBarAndResolvesSlots() {
+        val nav = listOf(
+            icon(0, 20, 2120, 180, 2260),   // Home
+            icon(1, 240, 2120, 400, 2260),  // Explore / Search
+            icon(2, 460, 2120, 620, 2260),  // Add / Create
+            icon(3, 680, 2120, 840, 2260),  // Notifications
+            icon(4, 900, 2120, 1060, 2260), // Profile
+        )
+        val bars = IconFallback.detectIconBars(nav, screen)
+        assertEquals(5, bars.size)
+        assertEquals("bottom-bar", bars[0]?.bar)
+        assertEquals(0, bars[0]?.slot)
+        assertEquals(4, bars[4]?.slot)
+
+        val described = IconFallback.describeUnlabeled(nav, screen, maxIcons = 5)
+        assertTrue(described[0].second.startsWith("bottom-bar[1/5]"))
+        assertTrue(described[4].second.startsWith("bottom-bar[5/5]"))
+
+        assertEquals(0, IconFallback.findUnlabeled("inicio", nav, screen)?.index)
+        assertEquals(1, IconFallback.findUnlabeled("descubrir", nav, screen)?.index)
+        assertEquals(2, IconFallback.findUnlabeled("crear", nav, screen)?.index)
+        assertEquals(4, IconFallback.findUnlabeled("perfil", nav, screen)?.index)
+    }
+
+    @Test fun cropSaliencyBeatsSmoothGradientAndFlatBox() {
+        val w = 12
+        val h = 12
+        val flat = IntArray(w * h) { 200 }
+        assertEquals(0, IconFallback.cropSaliencyScore(flat, w, h))
+
+        // Smooth horizontal gradient (e.g. wallpaper behind transparent box) should score 0
+        val gradient = IntArray(w * h) { idx -> 80 + (idx % w) * 6 }
+        assertEquals(0, IconFallback.cropSaliencyScore(gradient, w, h))
+
+        // Crisp dark glyph centered on light button background should score high
+        val glyph = IntArray(w * h) { 245 }
+        for (y in 3..8) {
+            glyph[y * w + 5] = 20
+            glyph[y * w + 6] = 20
+        }
+        for (x in 3..8) {
+            glyph[5 * w + x] = 20
+            glyph[6 * w + x] = 20
+        }
+        val score = IconFallback.cropSaliencyScore(glyph, w, h)
+        assertTrue("Expected crisp glyph saliency >= 40, got $score", score >= 40)
+    }
 }
