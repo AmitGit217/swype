@@ -23,6 +23,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
     private var unverified = 0
     /** Steps verified so far for the current objective, in order. */
     private val chainDone = ArrayList<String>()
+    private val startedAtMs = System.currentTimeMillis()
 
     fun requestStop() {
         stopped = true
@@ -70,8 +71,8 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             }
         } catch (e: InterruptedException) {
             result = "■ Stopped"
-        } catch (e: Exception) {
-            fail("Error: " + (e.message ?: e.javaClass.simpleName))
+        } catch (t: Throwable) {
+            fail("Error: " + (t.message ?: t.javaClass.simpleName))
         } finally {
             svc.overlay.clearTarget()
             StepLog.add(result)
@@ -99,6 +100,11 @@ class Runner(private val svc: ControllerService, private val task: String, priva
 
     private fun checkpoint() {
         if (stopped) throw InterruptedException()
+        if (System.currentTimeMillis() - startedAtMs > MAX_TASK_MS) {
+            stopped = true
+            state.status = TaskStatus.FAILED
+            throw IllegalStateException("task timed out")
+        }
         if (redirected) throw Redirected()
     }
 
@@ -455,5 +461,8 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         fail("Stopped after " + AgentProtocol.MAX_STEPS + " steps")
     }
 
-    companion object { private const val CANCELLED = "__cancelled__" }
+    companion object {
+        private const val CANCELLED = "__cancelled__"
+        const val MAX_TASK_MS = 90_000L
+    }
 }

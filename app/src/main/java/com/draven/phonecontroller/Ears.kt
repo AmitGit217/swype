@@ -13,18 +13,17 @@ import android.os.Looper
 import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Always-on offline listening, like a phone call: one raw microphone stream (VOICE_COMMUNICATION source on
  * the loudspeaker with hardware AEC, VOICE_RECOGNITION on headphones without AEC), Silero VAD to find speech,
  * and Whisper to turn each spoken turn into text. Nothing leaves the phone.
  *
- * Events (always on the main thread):
- *  - onSpeechStart: the user started talking (used for instant barge-in: the voice stops at once),
- *  - onPartial: a live caption of the turn so far (decoded about once a second while the user talks),
- *  - onFinal: the finished turn, with its language ("en" / "es").
- * While [echoGuard] is on (plus a 250 ms echo tail after it clears) speech has to last longer before it
- * counts as the user, so loudspeaker reverb doesn't interrupt or trigger a phantom turn.
+ * 0.3.21 unstuck hardening:
+ *  - [stop] stops the active AudioRecord immediately before joining (max 250 ms) so it never stalls the main thread.
+ *  - Whisper decode queue is capped ([MAX_PENDING_DECODES]) so stale segments never pile up into multi-minute lag.
+ *  - Speech turn length is hard-capped ([MAX_SPEECH_WINDOWS]) so VAD can never stay trapped in inSpeech=true.
  */
 class Ears(private val ctx: Context, private val listener: Listener) {
     interface Listener {
@@ -56,8 +55,10 @@ class Ears(private val ctx: Context, private val listener: Listener) {
     private val running = AtomicBoolean(false)
     private val reopenForRoute = AtomicBoolean(false)
     private var thread: Thread? = null
+    @Volatile private var activeRec: AudioRecord? = null
     private val decoder = Executors.newSingleThreadExecutor { r -> Thread(r, "ears-decode") }
     private val partialBusy = AtomicBoolean(false)
+    private val pendingDecodes = AtomicInteger(0)
     @Volatile private var muted = false
     private var effects = ArrayList<android.media.audiofx.AudioEffect>()
     /** Which microphone path is open (MediaRecorder.AudioSource), for logs and tests. */
@@ -78,8 +79,9 @@ class Ears(private val ctx: Context, private val listener: Listener) {
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
         if (running.get()) return true
-        val vad = try { VoiceModels.newVad(ctx) } catch (t: Throwable) { listener.onEarsError("vad: " + (t.message ?: "")); return false }
-        val rec = openMic() ?: run { vad.release(); listener.onEarsError("mic busy"); return false }
+        val vad = try { VoiceModels.newVad(ctx) } catch (t: Throwable) { main.post { listener.onEarsError("vad: " + (t.message ?: "")) }; return false }
+        val rec = openMic() ?: run { vad.release(); main.post { listener.onEarsError("mic busy") }; return false }
+        activeRec = rec
         reopenForRoute.set(false)
         CallAudio.addRouteListener(routeListener)
         running.set(true)
@@ -90,18 +92,17 @@ class Ears(private val ctx: Context, private val listener: Listener) {
     fun stop() {
         CallAudio.removeRouteListener(routeListener)
         running.set(false)
-        thread?.let { try { it.join(800) } catch (_: Exception) { } }
+        // Unblock any blocking AudioRecord.read() immediately so join never stalls the main thread.
+        try { activeRec?.stop() } catch (_: Throwable) { }
+        thread?.let { try { it.join(250) } catch (_: Exception) { } }
         thread = null
+        activeRec = null
         effects.forEach { try { it.release() } catch (_: Exception) { } }
         effects.clear()
     }
 
     fun release() { stop(); decoder.shutdownNow() }
 
-    /**
-     * Opens the microphone: the speech-recognition path with headphones, the call path (with its echo
-     * canceller) on the loudspeaker. Falls back to the other path, then the plain mic, if one can't open.
-     */
     @SuppressLint("MissingPermission")
     private fun openMic(): AudioRecord? {
         val rate = VoiceModels.RATE
@@ -121,11 +122,6 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         return null
     }
 
-    /**
-     * Hardware AEC on only for the loudspeaker call path (it removes the phone's own voice); off on
-     * VOICE_RECOGNITION (headphones) so it doesn't distort clean speech. Extra noise suppressor stays off:
-     * on the call path it attenuates and smears speech, which made Whisper miss words.
-     */
     private fun attachEffects(session: Int, src: Int) {
         effects.forEach { try { it.release() } catch (_: Throwable) { } }
         effects.clear()
@@ -145,7 +141,6 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         var reopened = 0
         val window = 512 // 32 ms at 16 kHz, Silero's window
         val pcm = ShortArray(window)
-        // The current turn, with a little audio from before the VAD fired so first syllables aren't cut.
         val preRoll = ArrayDeque<FloatArray>()
         val turn = ArrayList<FloatArray>()
         var inSpeech = false
@@ -161,12 +156,12 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                     try { rec.stop() } catch (_: Throwable) { }
                     rec.release()
                     rec = openMic() ?: throw IllegalStateException("mic lost on route change")
+                    activeRec = rec
                     rec.startRecording()
                     dead = 0; healthy = 0
                 }
                 val n = rec.read(pcm, 0, window)
-                // A dead or silenced recorder (read errors, or nothing but zeros: another capture took the mic)
-                // left the call deaf for good. After ~2 s it is opened again; healthy audio resets the cap.
+                if (!running.get()) break
                 if (VoicePolicy.isDeadWindow(pcm, n)) {
                     healthy = 0
                     if (n <= 0) Thread.sleep(5)
@@ -176,6 +171,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                         try { rec.stop() } catch (_: Throwable) { }
                         rec.release()
                         rec = openMic() ?: throw IllegalStateException("mic lost")
+                        activeRec = rec
                         rec.startRecording()
                     }
                     if (n <= 0) continue
@@ -196,12 +192,11 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                     if (!inSpeech) { inSpeech = true; turn.clear(); turn.addAll(preRoll); speechWindows = 0; announced = false }
                     turn.add(f)
                     speechWindows++
-                    // ~130 ms of speech normally; ~450 ms while the phone talks (plus 250 ms echo tail).
                     val guard = VoicePolicy.effectiveEchoGuard(_echoGuard, echoGuardClearedAt, System.currentTimeMillis())
                     val need = VoicePolicy.announceWindows(guard)
                     if (!announced && speechWindows >= need) { announced = true; main.post { listener.onSpeechStart() } }
                     val now = System.currentTimeMillis()
-                    if (partials && announced && now - lastPartialAt > VoicePolicy.partialIntervalMs(guard) && turn.size in VoicePolicy.minPartialWindows(guard)..300 && partialBusy.compareAndSet(false, true)) {
+                    if (partials && announced && pendingDecodes.get() == 0 && now - lastPartialAt > VoicePolicy.partialIntervalMs(guard) && turn.size in VoicePolicy.minPartialWindows(guard)..300 && partialBusy.compareAndSet(false, true)) {
                         lastPartialAt = now
                         val audio = VoicePolicy.normalizeForAsr(join(turn))
                         decoder.execute {
@@ -210,6 +205,15 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                                 if (h != null && running.get() && !VoiceText.isHallucination(h.text, audio.size / 16000.0)) main.post { listener.onPartial(h.text) }
                             } finally { partialBusy.set(false) }
                         }
+                    }
+                    // Hard ceiling so noisy environments can never trap VAD in inSpeech=true forever.
+                    if (speechWindows >= MAX_SPEECH_WINDOWS) {
+                        val forced = VoicePolicy.normalizeForAsr(join(turn))
+                        val wasAnnounced = announced
+                        vad.reset()
+                        inSpeech = false; announced = false; speechWindows = 0; turn.clear()
+                        if (wasAnnounced) main.post { listener.onSpeechEnd() }
+                        if (wasAnnounced && forced.size >= VoiceModels.RATE / 4) enqueueFinalDecode(forced)
                     }
                 } else {
                     preRoll.addLast(f); while (preRoll.size > VoicePolicy.PRE_ROLL_WINDOWS) preRoll.removeFirst()
@@ -221,21 +225,15 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                     val wasAnnounced = announced
                     inSpeech = false; announced = false; speechWindows = 0; turn.clear()
                     if (wasAnnounced) main.post { listener.onSpeechEnd() }
-                    // Too short to be words, or the phone's own voice that never passed the echo guard.
                     if (seg.size < VoiceModels.RATE / 4 || !wasAnnounced) continue
-                    decoder.execute {
-                        val h = VoiceModels.transcribe(ctx, seg, lang) ?: run { main.post { listener.onEarsError(VoiceModels.error) }; return@execute }
-                        if (!running.get()) return@execute
-                        if (VoiceText.isHallucination(h.text, seg.size / 16000.0)) { main.post { listener.onFinal("", h.lang) }; return@execute }
-                        lang = h.lang
-                        main.post { listener.onFinal(h.text, h.lang) }
-                    }
+                    enqueueFinalDecode(seg)
                 }
             }
         } catch (t: Throwable) {
-            main.post { listener.onEarsError("mic: " + (t.message ?: t.javaClass.simpleName)) }
+            if (running.get()) main.post { listener.onEarsError("mic: " + (t.message ?: t.javaClass.simpleName)) }
         } finally {
             CallAudio.removeRouteListener(routeListener)
+            activeRec = null
             try { rec.stop() } catch (_: Throwable) { }
             rec.release()
             vad.release()
@@ -243,7 +241,31 @@ class Ears(private val ctx: Context, private val listener: Listener) {
         }
     }
 
-    companion object { private const val TAG = "Swype/ears" }
+    private fun enqueueFinalDecode(seg: FloatArray) {
+        if (pendingDecodes.get() >= MAX_PENDING_DECODES) {
+            Log.w(TAG, "dropping stale audio segment (decode backlog full)")
+            return
+        }
+        pendingDecodes.incrementAndGet()
+        decoder.execute {
+            try {
+                if (!running.get()) return@execute
+                val h = VoiceModels.transcribe(ctx, seg, lang) ?: run { main.post { listener.onEarsError(VoiceModels.error) }; return@execute }
+                if (!running.get()) return@execute
+                if (VoiceText.isHallucination(h.text, seg.size / 16000.0)) { main.post { listener.onFinal("", h.lang) }; return@execute }
+                lang = h.lang
+                main.post { listener.onFinal(h.text, h.lang) }
+            } finally {
+                pendingDecodes.decrementAndGet()
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "Swype/ears"
+        private const val MAX_PENDING_DECODES = 2
+        private const val MAX_SPEECH_WINDOWS = 450 // ~14.4 s hard cap
+    }
 
     private fun join(parts: List<FloatArray>): FloatArray {
         val out = FloatArray(parts.sumOf { it.size })

@@ -10,6 +10,12 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The mini's offline model: Qwen3-1.7B (dynamic INT4) run by Google LiteRT-LM, on the phone only.
@@ -39,6 +45,18 @@ object LocalModel {
     private val sessionLock = Any()
     private var warmConv: Conversation? = null
     private val warmTracker = WarmSessionTracker()
+    private val activeStreamId = AtomicLong(0L)
+    @Volatile private var streamInFlight = false
+
+    const val TURN_TIMEOUT_MS = 14_000L
+    const val COLD_LOAD_TIMEOUT_MS = 25_000L
+
+    private val llmWatchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "local-model-watchdog").apply { isDaemon = true }
+    }
+    private val llmWorker = Executors.newCachedThreadPool { r ->
+        Thread(r, "local-model-worker").apply { isDaemon = true }
+    }
 
     fun dir(c: Context) = File(c.filesDir, "models")
     fun file(c: Context) = File(dir(c), FILE)
@@ -113,14 +131,22 @@ object LocalModel {
                 val path = file(c).absolutePath
                 val cache = File(c.cacheDir, "litertlm").apply { mkdirs() }.absolutePath
                 for (backend in listOf<Backend>(Backend.GPU(), Backend.CPU())) {
-                    try {
+                    val f = llmWorker.submit<Engine> {
                         val e = Engine(EngineConfig(modelPath = path, backend = backend, maxNumTokens = 2048, cacheDir = cache))
                         e.initialize()
-                        engine = e
+                        e
+                    }
+                    try {
+                        engine = f.get(COLD_LOAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         loadError = ""
                         return true
+                    } catch (t: TimeoutException) {
+                        f.cancel(true)
+                        loadError = "model load timed out"
                     } catch (t: Throwable) {
-                        loadError = (t.message ?: t.javaClass.simpleName).take(80)
+                        f.cancel(true)
+                        val cause = t.cause ?: t
+                        loadError = (cause.message ?: cause.javaClass.simpleName).take(80)
                     }
                 }
                 return false
@@ -139,10 +165,28 @@ object LocalModel {
 
     /** Closes the persistent warm Qwen conversation (e.g. on call end or error). */
     fun resetSession() {
+        activeStreamId.incrementAndGet()
+        streamInFlight = false
         synchronized(sessionLock) {
             try { warmConv?.close() } catch (_: Exception) { }
             warmConv = null
             warmTracker.onReset()
+        }
+    }
+
+    /** Immediately cancels any in-flight streaming LLM turn (orb tap, barge-in, watchdog). */
+    fun cancelActiveTurn() {
+        activeStreamId.incrementAndGet()
+        if (streamInFlight) {
+            streamInFlight = false
+            // Reset warm session off-caller-thread so closing a stalled native conv never blocks the UI thread.
+            llmWorker.execute {
+                synchronized(sessionLock) {
+                    try { warmConv?.close() } catch (_: Exception) { }
+                    warmConv = null
+                    warmTracker.onReset()
+                }
+            }
         }
     }
 
@@ -181,23 +225,32 @@ object LocalModel {
         } catch (_: Throwable) { null }
     }
 
-    /** The model's reply as it came (lines kept), or null. Reuses the warm persistent session to cut prefill lag. */
+    /** The model's reply as it came (lines kept), or null. Bounded by [TURN_TIMEOUT_MS] so it can never hang. */
     private fun raw(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
                     actions: Boolean, memoryHint: String? = null): String? {
         val e = engine ?: return null
         if (!e.isInitialized()) return null
-        return synchronized(sessionLock) {
-            val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel, memoryHint)
-            val conv = acquireWarmConversation(e, mini, bot, lang, history, actions, turnMsg.length) ?: return@synchronized null
-            try {
-                val msg = conv.sendMessage(turnMsg)
-                val out = msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
-                warmTracker.onTurnCompleted(turnMsg.length, out.length)
-                out.ifBlank { null }
-            } catch (_: Throwable) {
-                resetSession()
-                null
+        val f = llmWorker.submit<String?> {
+            synchronized(sessionLock) {
+                val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel, memoryHint)
+                val conv = acquireWarmConversation(e, mini, bot, lang, history, actions, turnMsg.length) ?: return@synchronized null
+                try {
+                    val msg = conv.sendMessage(turnMsg)
+                    val out = msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
+                    warmTracker.onTurnCompleted(turnMsg.length, out.length)
+                    out.ifBlank { null }
+                } catch (_: Throwable) {
+                    resetSession()
+                    null
+                }
             }
+        }
+        return try {
+            f.get(TURN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            f.cancel(true)
+            cancelActiveTurn()
+            null
         }
     }
 
@@ -222,17 +275,39 @@ object LocalModel {
                      memoryHint: String? = null) {
         val e = engine
         if (e == null || !e.isInitialized()) { onDone(null, false); return }
+        if (streamInFlight) cancelActiveTurn()
+        val myStream = activeStreamId.incrementAndGet()
+        val finished = AtomicBoolean(false)
+        var timeoutTask: ScheduledFuture<*>? = null
+
+        fun finishOnce(d: ModelActions.Decision?, spoke: Boolean) {
+            if (!finished.compareAndSet(false, true)) return
+            timeoutTask?.cancel(false)
+            if (activeStreamId.get() == myStream) streamInFlight = false
+            onDone(d, spoke)
+        }
+
         val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel, memoryHint)
         val conv = synchronized(sessionLock) {
             acquireWarmConversation(e, mini, bot, lang, history, actions = true, incomingChars = turnMsg.length)
         }
-        if (conv == null) { onDone(null, false); return }
+        if (conv == null) { finishOnce(null, false); return }
+        streamInFlight = true
+        timeoutTask = llmWatchdog.schedule({
+            if (finished.compareAndSet(false, true)) {
+                streamInFlight = false
+                resetSession()
+                onDone(null, false)
+            }
+        }, TURN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+
         val full = StringBuilder()
         var spokenUpTo = 0
         var talk: Boolean? = null // null until the first token shows whether this is an action line or JSON plan
         try {
             conv.sendMessageAsync(turnMsg, object : com.google.ai.edge.litertlm.MessageCallback {
                 override fun onMessage(message: com.google.ai.edge.litertlm.Message) {
+                    if (finished.get() || activeStreamId.get() != myStream) return
                     full.append(message.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text })
                     val visible = clean(full.toString())
                     if (talk == null) {
@@ -245,7 +320,6 @@ object LocalModel {
                         }
                     }
                     if (talk == true) {
-                        // Speak every sentence that is complete (followed by more text).
                         val parts = VoiceText.sentences(visible.substring(minOf(spokenUpTo, visible.length)))
                         if (parts.size > 1) {
                             val ready = parts.dropLast(1).joinToString(" ")
@@ -255,20 +329,27 @@ object LocalModel {
                     }
                 }
                 override fun onDone() {
+                    if (activeStreamId.get() != myStream) { finishOnce(null, false); return }
                     synchronized(sessionLock) { warmTracker.onTurnCompleted(turnMsg.length, full.length) }
                     val visible = clean(full.toString())
                     if (talk == true) {
                         val rest = visible.substring(minOf(spokenUpTo, visible.length)).trim()
                         if (rest.isNotEmpty()) onSpeech(HumanTouch.humanize(rest))
-                        onDone(ModelActions.Decision.Say(HumanTouch.humanize(visible)), spokenUpTo > 0 || rest.isNotEmpty())
+                        finishOnce(ModelActions.Decision.Say(HumanTouch.humanize(visible)), spokenUpTo > 0 || rest.isNotEmpty())
                     } else {
                         val d = if (full.isBlank()) null else ModelActions.parse(full.toString()).takeUnless { it is ModelActions.Decision.Say && it.text.isBlank() }
-                        if (d is ModelActions.Decision.Say && d.text.isNotBlank()) { onSpeech(HumanTouch.humanize(d.text)); onDone(d, true) } else onDone(d, false)
+                        if (d is ModelActions.Decision.Say && d.text.isNotBlank()) { onSpeech(HumanTouch.humanize(d.text)); finishOnce(d, true) } else finishOnce(d, false)
                     }
                 }
-                override fun onError(throwable: Throwable) { resetSession(); onDone(null, false) }
+                override fun onError(throwable: Throwable) {
+                    resetSession()
+                    finishOnce(null, false)
+                }
             })
-        } catch (_: Throwable) { resetSession(); onDone(null, false) }
+        } catch (_: Throwable) {
+            resetSession()
+            finishOnce(null, false)
+        }
     }
 
     fun systemPrompt(mini: String, bot: String, lang: String, screen: String?, appLabel: String?, history: List<String>,
@@ -444,10 +525,19 @@ object LocalModel {
                 thinkingConfig = ThinkingConfig(enableThinking = false),
                 maxOutputToken = 96,
             ))
+            val f = llmWorker.submit<String> {
+                try {
+                    val msg = conv.sendMessage("Pick the single best recovery action.")
+                    msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.trim()
+                } finally { try { conv.close() } catch (_: Exception) { } }
+            }
             val rawOut = try {
-                val msg = conv.sendMessage("Pick the single best recovery action.")
-                msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.trim()
-            } finally { try { conv.close() } catch (_: Exception) { } }
+                f.get(TURN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) {
+                f.cancel(true)
+                try { conv.close() } catch (_: Exception) { }
+                return null
+            }
             val cleaned = clean(rawOut)
             if (cleaned.isBlank() || cleaned.uppercase().startsWith("NONE")) return null
             val dec = ModelActions.parse(cleaned)

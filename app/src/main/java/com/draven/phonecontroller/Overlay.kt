@@ -130,7 +130,7 @@ class Overlay(private val svc: AccessibilityService) {
         }
         row.addView(st, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
         val sv = StopView(svc) { onStop?.invoke() }.apply { applyPalette(palette) }
-        row.addView(sv, LinearLayout.LayoutParams(dp(44), dp(32)))
+        row.addView(sv, LinearLayout.LayoutParams(dp(48), dp(40)))
         r.addView(row)
         val box = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         val at = TextView(svc).apply {
@@ -384,10 +384,23 @@ class Overlay(private val svc: AccessibilityService) {
 
     fun cancelPending() { main.post { answer(false) } }
 
-    /** Lets injected gestures reach the app under the pill. Runs synchronously on the main thread. */
+    private val passThroughFailsafe = Runnable {
+        try {
+            val r = root
+            val p = params
+            if (r != null && p != null && (p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+                p.flags = p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                r.alpha = 1f
+                wm.updateViewLayout(r, p)
+            }
+        } catch (_: Exception) { }
+    }
+
+    /** Lets injected gestures reach the app under the pill. Runs synchronously on the main thread, with a 2s failsafe. */
     fun passThrough(on: Boolean) {
         val latch = CountDownLatch(1)
         main.post {
+            main.removeCallbacks(passThroughFailsafe)
             try {
                 val r = root
                 val p = params
@@ -396,6 +409,7 @@ class Overlay(private val svc: AccessibilityService) {
                     else p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                     r.alpha = if (on) 0.35f else 1f
                     wm.updateViewLayout(r, p)
+                    if (on) main.postDelayed(passThroughFailsafe, 2_000L)
                 }
             } catch (_: Exception) { }
             latch.countDown()

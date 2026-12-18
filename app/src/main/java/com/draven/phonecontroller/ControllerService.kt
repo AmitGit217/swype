@@ -124,7 +124,23 @@ class ControllerService : AccessibilityService() {
         return true
     }
 
-    fun stopTask() { runner?.requestStop(); if (this::overlay.isInitialized) overlay.clearTarget(); SwypeTileService.requestSync(this) }
+    fun stopTask() {
+        val r = runner
+        r?.requestStop()
+        if (this::overlay.isInitialized) overlay.clearTarget()
+        SwypeTileService.requestSync(this)
+        if (r != null) {
+            main.postDelayed({
+                synchronized(this) {
+                    if (runner === r && !r.isAlive) {
+                        runner = null
+                        if (this::overlay.isInitialized) overlay.hide()
+                        SwypeTileService.requestSync(this)
+                    }
+                }
+            }, 1_500L)
+        }
+    }
 
     /**
      * The user corrected the running task (spoke again mid-task). The runner drops its old steps and goes on

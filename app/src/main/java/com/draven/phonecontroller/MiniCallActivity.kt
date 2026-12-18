@@ -93,6 +93,17 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     private var held: Triple<String, String, (() -> Unit)?>? = null
     private var heardLang = ""
     private val lines = ArrayDeque<String>()
+    private val watchdog = CallStateWatchdog()
+    private val watchdogTick = object : Runnable {
+        override fun run() {
+            if (ended) return
+            val now = System.currentTimeMillis()
+            if (watchdog.checkDuckExpiry(now)) mouth.duck(false)
+            val stall = watchdog.checkStall(now)
+            if (stall != null) recoverFromStall(stall)
+            main.postDelayed(this, 1_000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,7 +126,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         VoiceModels.warm(this)
         CallMicService.start(this)
         CallAudio.begin(this)
-        mouth = Mouth(this).apply { onAudioLevel = { lvl -> if (orbMode == "speaking") updateOrbEnergy(lvl) } }
+        mouth = Mouth(this).apply { onAudioLevel = { lvl -> if (orbMode == "speaking") { watchdog.noteProgress(System.currentTimeMillis()); updateOrbEnergy(lvl) } } }
+        main.postDelayed(watchdogTick, 1_000L)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC)
         else setupEars()
@@ -183,6 +195,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
                 gradientRadius = dp(CallIcons.ORB_DP) * 0.5f
             }
             alpha = 0.9f
+            contentDescription = "Tap to stop or reset"
+            setOnClickListener { interruptOrbTap() }
         }
         orbBox.addView(orb, FrameLayout.LayoutParams(dp(CallIcons.ORB_DP), dp(CallIcons.ORB_DP), Gravity.CENTER))
         root.addView(orbBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -291,7 +305,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             "thinking" -> Triple(0.80f, 0.88f, 800L)
             else -> Triple(0.80f, 0.80f, 1000L)
         }
-        val targetAlpha = if (s == "thinking" || s == "idle") 0.58f else 0.90f
+        val targetAlpha = when (s) { "idle" -> 0.58f; "thinking" -> 0.85f; else -> 0.90f }
         orbAnim?.cancel()
         if (!changed) {
             (orb.background as? GradientDrawable)?.colors = orbColors(s)
@@ -356,7 +370,45 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
 
     private fun state(s: String) {
         stateLine.text = s // engine notes ("basic voice", "type instead") stay out of the user-facing status
+        watchdog.enter(CallStateWatchdog.phaseFromLabel(s), System.currentTimeMillis())
         orbState(when (s) { "Listening" -> "listening"; "Speaking" -> "speaking"; "Thinking", "Working", "Changing course" -> "thinking"; else -> "idle" })
+    }
+
+    /** 1-tap instant reset on the orb: hard-cancels any active speech, LLM turn, or action loop in <50ms. */
+    private fun interruptOrbTap() {
+        if (ended) return
+        val wasActive = busyTurn || speakingText.isNotEmpty() || callTaskRunning() || orbMode == "thinking" || orbMode == "speaking"
+        Haptics.confirm(orb)
+        resetActiveTurnToListening(countAsRecovery = false)
+        if (!wasActive && ears == null) listen()
+    }
+
+    /** Automatic stall recovery from [CallStateWatchdog]: breaks any frozen state cleanly back to Listening. */
+    private fun recoverFromStall(stall: CallStateWatchdog.Stall) {
+        if (ended) return
+        StepLog.add("↻ Auto-recovered from ${stall.reason}")
+        Haptics.tick(orb)
+        resetActiveTurnToListening(countAsRecovery = true)
+    }
+
+    private fun resetActiveTurnToListening(countAsRecovery: Boolean) {
+        turn++
+        main.removeCallbacks(partialCommit)
+        busyTurn = false
+        LocalModel.cancelActiveTurn()
+        if (callTaskRunning()) ControllerService.instance?.stopTask()
+        callTask = -1
+        partialTask = null
+        mouth.stop()
+        mouth.duck(false)
+        speakingText = ""
+        afterSpeak = null
+        held = null
+        ears?.echoGuard = false
+        showLive("")
+        watchdog.markRecovered(System.currentTimeMillis(), CallStateWatchdog.Phase.LISTENING, countAsRecovery)
+        state("Listening")
+        listen()
     }
 
     // ---------- speech out ----------
@@ -424,12 +476,29 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     // ---------- speech in: the offline engine ----------
 
     private fun setupEars() {
-        if (VoiceModels.bundled(this)) {
-            val e = Ears(this, this)
-            e.lang = if (Locale.getDefault().language == "es") "es" else "en"
-            if (e.start()) { ears = e; speechNote = ""; return }
-        }
-        setupRecognizer()
+        val app = applicationContext
+        val initLang = if (Locale.getDefault().language == "es") "es" else "en"
+        Thread({
+            if (ended) return@Thread
+            if (VoiceModels.bundled(app)) {
+                val e = Ears(app, this@MiniCallActivity)
+                e.lang = initLang
+                if (e.start()) {
+                    main.post {
+                        if (ended) { e.release(); return@post }
+                        ears = e
+                        speechNote = ""
+                        if (!busyTurn && speakingText.isEmpty()) listen()
+                    }
+                    return@Thread
+                }
+            }
+            main.post {
+                if (ended) return@post
+                setupRecognizer()
+                if (!busyTurn && speakingText.isEmpty()) listen()
+            }
+        }, "swype-ears-init").start()
     }
 
     override fun onSpeechStart() {
@@ -440,13 +509,14 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         // words that aren't the reply (heardPartial / heardFinal).
         if (speakingText.isNotEmpty()) {
             if (VoicePolicy.cutOnSpeechStart(headphones())) bargeIn()
-            else { mouth.duck(true); return }
+            else { watchdog.noteDuck(true, System.currentTimeMillis()); mouth.duck(true); return }
         }
         orbState("hearing")
         if (!resumed) ControllerService.instance?.overlay?.act("👂", "")
     }
 
     override fun onSpeechEnd() {
+        watchdog.noteDuck(false, System.currentTimeMillis())
         if (!ended && speakingText.isNotEmpty()) mouth.duck(false)
     }
 
@@ -459,7 +529,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         if (h != null && !LiveLoop.isBargeIn(text, h.first + " " + transcript.text)) { resumeHeld(); return }
         held = null
         heardLang = lang
-        if (busyTurn) { busyTurn = false; turn++ } // a new turn replaces the answer being thought about
+        if (busyTurn) { busyTurn = false; turn++; LocalModel.cancelActiveTurn() } // a new turn replaces the answer being thought about
         listening = true
         heardFinal(text)
     }
@@ -586,7 +656,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         main.removeCallbacks(partialCommit)
         showLive("")
         if (ended || busyTurn) return
-        if (speakingText.isNotEmpty() && !LiveLoop.isBargeIn(t, speakingText)) { listen(); return } // its own voice
+        if (speakingText.isNotEmpty() && !LiveLoop.isBargeIn(t, speakingText)) { mouth.duck(false); watchdog.noteDuck(false, System.currentTimeMillis()); return } // its own voice
         val early = partialTask
         if (early != null) {
             partialTask = null
@@ -726,7 +796,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         Thread({
             val start = System.currentTimeMillis()
             Thread.sleep(120)
-            while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < 180_000) Thread.sleep(60)
+            while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < CallStateWatchdog.ACTING_MAX_MS) Thread.sleep(60)
+            if (svc.isBusy() && svc.taskCount == number) svc.stopTask()
             if (svc.taskCount != number) return@Thread
             val result = svc.lastResult
             if (result.startsWith("✓") && !spokenUtterance.isNullOrBlank()) {
@@ -803,7 +874,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         listen()
         Thread({
             val start = System.currentTimeMillis()
-            while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < 180_000) Thread.sleep(60)
+            while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < CallStateWatchdog.ACTING_MAX_MS) Thread.sleep(60)
+            if (svc.isBusy() && svc.taskCount == number) svc.stopTask()
             if (svc.taskCount != number) return@Thread
             val lang = talkLang()
             val said = MiniCall.reply("running", svc.lastResult, bot(), false, lang, humanN++)
@@ -1009,6 +1081,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     override fun onDestroy() {
         ended = true
         open = false
+        LocalModel.cancelActiveTurn()
         SwypeTileService.requestSync(this)
         main.removeCallbacksAndMessages(null)
         try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) { }

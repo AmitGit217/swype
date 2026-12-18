@@ -362,16 +362,24 @@ class MainActivity : Activity() {
 
     private fun refreshModelSetup() {
         if (ModelDownloader.allReady(this)) {
-            modelSetupBox.visibility = View.GONE
+            if (ModelDownloader.kokoroState == ModelDownloader.State.DOWNLOADING) {
+                modelSetupBox.visibility = View.VISIBLE
+                modelSetupLine.text = ModelDownloader.statusLine()
+                modelProgress.visibility = View.VISIBLE
+                val pct = ModelDownloader.kokoroPercent.coerceIn(0, 100)
+                modelProgress.isIndeterminate = pct == 0
+                modelProgress.progress = pct
+            } else {
+                modelSetupBox.visibility = View.GONE
+            }
             return
         }
         val st = ModelDownloader.state
-        if (st == ModelDownloader.State.IDLE || st == ModelDownloader.State.READY) {
-            modelSetupBox.visibility = View.GONE
-            return
+        if (st == ModelDownloader.State.IDLE) {
+            ModelDownloader.ensureAll(this)
         }
         modelSetupBox.visibility = View.VISIBLE
-        modelSetupLine.text = ModelDownloader.statusLine()
+        modelSetupLine.text = ModelDownloader.statusLine().ifBlank { "Setting up models (once)…" }
         val isErr = st == ModelDownloader.State.ERROR
         modelProgress.visibility = if (isErr) View.GONE else View.VISIBLE
         if (!isErr) {

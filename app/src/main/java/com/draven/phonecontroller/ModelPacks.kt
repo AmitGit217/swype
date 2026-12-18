@@ -4,11 +4,13 @@ import java.io.File
 
 /**
  * Versioned offline model packs downloaded once into persistent app storage (filesDir/models/).
- * Keeping them out of the APK shrinks every Swype update from ~1.21 GB down to ~25-35 MB.
+ * Keeping them out of the APK shrinks every Swype update from ~1.21 GB down to ~22-35 MB.
  */
 object ModelPacks {
     const val RELEASE_TAG = "models-v1"
     const val BASE_URL = "https://github.com/AmitGit217/swype/releases/download/$RELEASE_TAG"
+    const val KOKORO_RELEASE_TAG = "models-v2"
+    const val KOKORO_BASE_URL = "https://github.com/AmitGit217/swype/releases/download/$KOKORO_RELEASE_TAG"
 
     data class Pack(
         val id: String,
@@ -43,7 +45,26 @@ object ModelPacks {
         isZip = false,
     )
 
+    /**
+     * Optional upgrade neural voice: Kokoro-82M fp32 multi-lang (Apache-2.0, 24 kHz streaming).
+     * EN af_heart (sid 3) + ES ef_dora (sid 28). Piper remains installed for instant cues & fallback.
+     */
+    val KOKORO = Pack(
+        id = "kokoro",
+        label = "HD neural voice",
+        url = "$KOKORO_BASE_URL/swype-kokoro-fp32-v1.zip",
+        fileName = "swype-kokoro-fp32-v1.zip",
+        bytes = 328_392_776L,
+        sha256 = "deb9d423ae403d40fd740a52239782e2e02ad5e86a1605e81cfaa90fcb9998d7",
+        stampName = "kokoro-fp32-v1.ok",
+        isZip = true,
+    )
+
+    /** Required first-run packs. */
     val ALL = listOf(VOICE, QWEN)
+
+    /** Optional upgrade packs downloaded in the background without ever blocking calls. */
+    val OPTIONAL = listOf(KOKORO)
 
     val VOICE_REQUIRED_FILES = listOf(
         "vad/silero_vad.onnx",
@@ -56,8 +77,15 @@ object ModelPacks {
         "tts-es/tokens.txt",
     )
 
+    val KOKORO_REQUIRED_FILES = listOf(
+        "model.onnx",
+        "voices.bin",
+        "tokens.txt",
+    )
+
     fun modelsDir(filesDir: File) = File(filesDir, "models")
     fun voiceDir(filesDir: File) = File(modelsDir(filesDir), "voice")
+    fun kokoroDir(filesDir: File) = File(modelsDir(filesDir), "kokoro")
     fun qwenFile(filesDir: File) = File(modelsDir(filesDir), QWEN.fileName)
     fun stampFile(filesDir: File, pack: Pack) = File(modelsDir(filesDir), pack.stampName)
 }

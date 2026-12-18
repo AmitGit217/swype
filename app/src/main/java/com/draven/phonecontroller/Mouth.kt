@@ -13,40 +13,49 @@ import android.util.Log
 import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * The spoken voice. Offline neural text-to-speech (Piper via sherpa-onnx) played through an AudioTrack on
- * the voice-call stream, so the phone's echo canceller knows what it is playing.
+ * The spoken voice. Offline neural text-to-speech played through an AudioTrack on the voice-call stream,
+ * so the phone's echo canceller knows what it is playing.
  *
- * Sentence by sentence: the reply is split into sentences; the first one plays as soon as it is synthesized
- * while the next ones are synthesized behind it. [append] adds more text while it is already talking (for
- * replies that stream in). [stop] cuts the voice at once (barge-in) and returns what was left unsaid.
- *
- * 0.3.10, so the voice is always heard:
- *  - 16-bit PCM (float output is not taken by every Samsung call path) raised to a clear level,
- *  - the track's real output device is checked; the earpiece (without headphones) is moved to the loudspeaker,
- *  - any sentence the neural voice can't say (model not loaded, error, silent audio, track failure) is said
- *    by Android's own TextToSpeech, which is started up front so it is ready; nothing is dropped silently,
- *  - every failure is logged (tag Swype/voice) and kept in [status].
+ * 0.3.21 upgrades:
+ *  - Kokoro-82M fp32 streaming neural voice (24 kHz, EN af_heart sid 3, ES ef_dora sid 28) via
+ *    [com.k2fsa.sherpa.onnx.OfflineTts.generateWithCallback] for ~0.2s time-to-first-audio and instant
+ *    native abort on barge-in / orb tap (returning 0 from the callback when [gen] changes).
+ *  - Piper VITS remains installed for instant ultra-short cues (<= 14 chars) and automatic fallback.
+ *  - Single-thread AudioTrack ownership: [playLoop] exclusively calls pause/flush/write/release, and
+ *    writes in 20 ms WRITE_NON_BLOCKING slices with a 2 s stall guard so [stopInternal] never deadlocks.
+ *  - 5 s Android TTS init watchdog so fallback speech can never hang waiting for TextToSpeech.onInit.
  */
 class Mouth(private val ctx: Context) {
+    private data class AudioChunk(
+        val gen: Int,
+        val samples: FloatArray,
+        val rate: Int,
+        val endOfSentence: Boolean,
+    )
+
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var gen = 0
     private val sentences = LinkedBlockingQueue<Pair<Int, String>>()
-    private val audio = LinkedBlockingQueue<Triple<Int, FloatArray, Int>>()
+    private val audio = LinkedBlockingQueue<AudioChunk>()
     private val pending = AtomicInteger(0)
-    @Volatile private var track: AudioTrack? = null
-    /** Frames written since the track was last flushed (owned exclusively by playLoop). */
+    private val flushRequested = AtomicBoolean(false)
+
+    // Owned exclusively by playLoop (and release() after playLoop exits).
+    private var track: AudioTrack? = null
     private var written = 0L
     private var lastPlayedGen = -1
+
     @Volatile private var routeChecksLeft = 0
     private var onDone: (() -> Unit)? = null
     @Volatile private var lang = "en"
     private val unsaid = ArrayList<String>()
     @Volatile var speaking = false
         private set
-    /** "neural" once Piper spoke, "android" when it fell back to the phone's TTS. */
+    /** "kokoro" when Kokoro fp32 spoke, "neural" when Piper spoke, "android" on Android TTS fallback. */
     @Volatile var engine = ""
         private set
     /** Last problem with the voice ("" when fine). */
@@ -110,11 +119,11 @@ class Mouth(private val ctx: Context) {
         speaking = false
         duckTarget = 1f
         pending.set(0)
+        flushRequested.set(true)
         sentences.clear(); audio.clear()
         synchronized(unsaid) { unsaid.clear() }
         synchronized(fallbackWaiting) { fallbackWaiting.clear() }
         main.post { onAudioLevel?.invoke(0f) }
-        track?.let { try { it.pause(); it.flush() } catch (_: Throwable) { } }
         try { fallback?.stop() } catch (_: Throwable) { }
     }
 
@@ -122,7 +131,9 @@ class Mouth(private val ctx: Context) {
         alive = false
         stopInternal()
         synth.interrupt(); player.interrupt()
+        try { player.join(250) } catch (_: Throwable) { }
         try { track?.release() } catch (_: Throwable) { }
+        track = null
         try { fallback?.shutdown() } catch (_: Throwable) { }
     }
 
@@ -136,22 +147,78 @@ class Mouth(private val ctx: Context) {
             val (g, s) = try { sentences.poll(500, TimeUnit.MILLISECONDS) ?: continue } catch (_: InterruptedException) { return }
             if (g != gen) continue
             val l = lang
+            val spokenText = VoiceText.forSpeech(s, l)
+            val isShortCue = s.trim().length <= SHORT_CUE_CHARS
+
+            // Prefer Kokoro fp32 streaming for natural speech (skip for ultra-short cues when Piper is already ready).
+            val kokoro = if (!isShortCue || VoiceModels.voice(ctx, l) == null) VoiceModels.kokoroVoice(ctx, l) else null
+            if (kokoro != null) {
+                if (synthKokoroStreaming(kokoro, g, s, spokenText, l)) continue
+                if (g != gen || !alive) continue
+            }
+
+            // Piper VITS (instant cues + seamless automatic fallback).
             val tts = VoiceModels.voice(ctx, l)
             if (tts == null) { problem("neural voice not loaded: " + VoiceModels.error); toFallback(g, s, l); continue }
             try {
-                val spokenText = VoiceText.forSpeech(s, l)
                 val out = tts.generate(spokenText, VoiceModels.speaker(l), VoicePolicy.sentenceSpeed(s, l))
                 if (g != gen) continue
                 if (VoicePolicy.isSilent(out.samples)) { problem("neural voice gave silence for: " + s.take(30)); toFallback(g, s, l); continue }
                 val rate = if (out.sampleRate > 0) out.sampleRate else tts.sampleRate()
                 engine = "neural"
-                // Natural breath-sized gaps (shorter for speculative first-clause breaks) and click-free edges.
                 val tailMs = if (VoiceText.isClauseChunk(s)) VoicePolicy.CLAUSE_TAIL_MS else VoicePolicy.TAIL_MS
-                audio.put(Triple(g, VoicePolicy.shapeSentence(out.samples, rate, tailMs), rate))
+                audio.put(AudioChunk(g, VoicePolicy.shapeSentence(out.samples, rate, tailMs), rate, endOfSentence = true))
             } catch (t: Throwable) {
                 problem("neural voice failed", t)
                 toFallback(g, s, l)
             }
+        }
+    }
+
+    /**
+     * Streams Kokoro fp32 chunks straight to [audio] via generateWithCallback (~0.2s first audio).
+     * Returning 0 from the callback aborts native synthesis immediately on barge-in or orb tap.
+     * Returns true if Kokoro handled the sentence (or it was cancelled); false to fall back to Piper.
+     */
+    private fun synthKokoroStreaming(
+        kokoro: com.k2fsa.sherpa.onnx.OfflineTts,
+        g: Int,
+        rawSentence: String,
+        spokenText: String,
+        l: String,
+    ): Boolean {
+        return try {
+            val rate = kokoro.sampleRate().let { if (it > 0) it else VoiceModels.KOKORO_RATE }
+            val speed = if (l == "es") 1.04f else 1.02f
+            var emittedAny = false
+            val out = kokoro.generateWithCallback(spokenText, VoiceModels.kokoroSpeaker(l), speed) { chunk ->
+                if (g != gen || !alive) return@generateWithCallback 0
+                if (chunk.isNotEmpty() && !VoicePolicy.isSilent(chunk)) {
+                    emittedAny = true
+                    engine = "kokoro"
+                    audio.put(AudioChunk(g, chunk, rate, endOfSentence = false))
+                }
+                if (g == gen && alive) 1 else 0
+            }
+            if (g != gen || !alive) return true
+            if (!emittedAny) {
+                if (out != null && !VoicePolicy.isSilent(out.samples)) {
+                    engine = "kokoro"
+                    val tailMs = if (VoiceText.isClauseChunk(rawSentence)) VoicePolicy.CLAUSE_TAIL_MS else VoicePolicy.TAIL_MS
+                    audio.put(AudioChunk(g, VoicePolicy.shapeSentence(out.samples, rate, tailMs), rate, endOfSentence = true))
+                    return true
+                }
+                problem("kokoro gave silence for: " + rawSentence.take(30))
+                return false
+            }
+            // Add a short natural breath tail at end of streamed sentence and mark sentence complete.
+            val tailMs = if (VoiceText.isClauseChunk(rawSentence)) VoicePolicy.CLAUSE_TAIL_MS else VoicePolicy.TAIL_MS
+            val tailSamples = FloatArray((tailMs * rate / 1000).coerceAtLeast(0))
+            audio.put(AudioChunk(g, tailSamples, rate, endOfSentence = true))
+            true
+        } catch (t: Throwable) {
+            problem("kokoro streaming failed", t)
+            false
         }
     }
 
@@ -171,6 +238,18 @@ class Mouth(private val ctx: Context) {
         return t
     }
 
+    /** Executed exclusively on playLoop's thread so AudioTrack never sees concurrent pause/flush/write. */
+    private fun flushTrackOnPlayThread() {
+        flushRequested.set(false)
+        track?.let { t ->
+            try {
+                if (t.playState == AudioTrack.PLAYSTATE_PLAYING) t.pause()
+                t.flush()
+            } catch (_: Throwable) { }
+        }
+        written = 0L
+    }
+
     /** The voice must not end up on the earpiece when no headphones are connected (Samsung VoIP default). */
     private fun checkRoute(t: AudioTrack) {
         if (routeChecksLeft <= 0) return
@@ -182,7 +261,6 @@ class Mouth(private val ctx: Context) {
             if (VoicePolicy.needsSpeakerFix(type, CallAudio.headphones(am))) {
                 problem("voice was on the earpiece; moving it to the loudspeaker")
                 CallAudio.route(am)
-                // Keep one more check on a later slice to verify the route actually moved.
                 if (routeChecksLeft > 1) routeChecksLeft = 1
             } else {
                 routeChecksLeft = 0
@@ -192,59 +270,80 @@ class Mouth(private val ctx: Context) {
 
     private fun playLoop() {
         while (alive) {
-            val (g, samples, rate) = try { audio.poll(500, TimeUnit.MILLISECONDS) ?: continue } catch (_: InterruptedException) { return }
+            if (flushRequested.get()) flushTrackOnPlayThread()
+            val chunk = try { audio.poll(100, TimeUnit.MILLISECONDS) ?: continue } catch (_: InterruptedException) { return }
+            if (flushRequested.get()) flushTrackOnPlayThread()
+            val g = chunk.gen
             if (g != gen) continue
+            val samples = chunk.samples
+            val rate = chunk.rate
             val l = lang
             try {
                 val t = ensureTrack(rate)
                 if (lastPlayedGen != g) {
-                    // Flush on playLoop's own thread so playbackHeadPosition and written always start at 0 together.
-                    try { t.pause(); t.flush() } catch (_: Throwable) { }
-                    written = 0L
+                    flushTrackOnPlayThread()
                     duckGain = duckTarget
                     lastPlayedGen = g
                 }
-                val pcm = VoicePolicy.toPcm16(samples, VoicePolicy.speakerGain(samples))
-                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
-                // Write in small slices so a barge-in ducks or stops within ~50 ms.
-                var off = 0
-                val slice = rate / 20
-                while (off < pcm.size && g == gen && alive) {
-                    val n = minOf(slice, pcm.size - off)
-                    val nextGain = VoicePolicy.nextDuckGain(duckGain, duckTarget)
-                    val cb = onAudioLevel
-                    if (cb != null && g == gen) {
-                        val endIdx = minOf(off + n, samples.size)
-                        val lvl = if (off < endIdx) VoicePolicy.rmsLevel(samples.copyOfRange(off, endIdx)) * nextGain else 0f
-                        main.post { if (g == gen) cb.invoke(lvl) }
+                if (samples.isNotEmpty()) {
+                    val pcm = VoicePolicy.toPcm16(samples, VoicePolicy.speakerGain(samples))
+                    if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
+                    // Write in 20 ms WRITE_NON_BLOCKING slices so barge-in / orb tap cuts within ~20 ms and never deadlocks.
+                    var off = 0
+                    val slice = (rate / 50).coerceAtLeast(160)
+                    var zeroWriteSince = 0L
+                    while (off < pcm.size && g == gen && alive && !flushRequested.get()) {
+                        val n = minOf(slice, pcm.size - off)
+                        val nextGain = VoicePolicy.nextDuckGain(duckGain, duckTarget)
+                        val cb = onAudioLevel
+                        if (cb != null && g == gen) {
+                            val endIdx = minOf(off + n, samples.size)
+                            val lvl = if (off < endIdx) VoicePolicy.rmsLevel(samples.copyOfRange(off, endIdx)) * nextGain else 0f
+                            main.post { if (g == gen) cb.invoke(lvl) }
+                        }
+                        val w = if (duckGain == 1f && nextGain == 1f) {
+                            t.write(pcm, off, n, AudioTrack.WRITE_NON_BLOCKING)
+                        } else {
+                            val ramped = VoicePolicy.applyGainRamp(pcm, off, n, duckGain, nextGain)
+                            t.write(ramped, 0, ramped.size, AudioTrack.WRITE_NON_BLOCKING)
+                        }
+                        if (w < 0) throw IllegalStateException("audio write error $w")
+                        if (w == 0) {
+                            val now = System.currentTimeMillis()
+                            if (zeroWriteSince == 0L) zeroWriteSince = now
+                            else if (now - zeroWriteSince > WRITE_STALL_MS) throw IllegalStateException("audio track stalled")
+                            Thread.sleep(8)
+                            continue
+                        }
+                        zeroWriteSince = 0L
+                        duckGain = nextGain
+                        off += w
+                        if (g == gen) written += w
+                        checkRoute(t)
                     }
-                    val w = if (duckGain == 1f && nextGain == 1f) {
-                        t.write(pcm, off, n, AudioTrack.WRITE_BLOCKING)
-                    } else {
-                        val ramped = VoicePolicy.applyGainRamp(pcm, off, n, duckGain, nextGain)
-                        t.write(ramped, 0, ramped.size, AudioTrack.WRITE_BLOCKING)
-                    }
-                    duckGain = nextGain
-                    if (w < 0) throw IllegalStateException("audio write error $w")
-                    if (w == 0) break
-                    off += w
-                    if (g == gen) written += w
-                    checkRoute(t)
                 }
-                if (g != gen) continue
-                sentenceDone()
-                if (pending.get() <= 0) {
-                    // Wait for the last sentence to actually leave the speaker before saying "done".
-                    val end = written
-                    val deadline = System.currentTimeMillis() + samples.size * 1000L / rate + 600
-                    while (g == gen && (t.playbackHeadPosition.toLong() and 0xffffffffL) < end && System.currentTimeMillis() < deadline) Thread.sleep(20)
-                    finish(g)
+                if (g != gen || flushRequested.get()) {
+                    flushTrackOnPlayThread()
+                    continue
+                }
+                if (chunk.endOfSentence) {
+                    sentenceDone()
+                    if (pending.get() <= 0) {
+                        // Wait for the last sentence to leave the speaker, bounded by a strict deadline.
+                        val end = written
+                        val drainMs = (samples.size * 1000L / rate.coerceAtLeast(1)).coerceIn(200L, 4_000L) + 500L
+                        val deadline = System.currentTimeMillis() + drainMs
+                        while (g == gen && !flushRequested.get() && (t.playbackHeadPosition.toLong() and 0xffffffffL) < end && System.currentTimeMillis() < deadline) {
+                            Thread.sleep(20)
+                        }
+                        if (g == gen && !flushRequested.get()) finish(g)
+                    }
                 }
             } catch (_: InterruptedException) { return } catch (t: Throwable) {
-                // The neural audio couldn't be played: say the sentence with Android's voice instead.
                 problem("voice playback failed", t)
                 try { track?.release() } catch (_: Throwable) { }
                 track = null
+                written = 0L
                 val s = synchronized(unsaid) { unsaid.firstOrNull() }
                 if (s != null && g == gen) toFallback(g, s, l) else { sentenceDone(); if (pending.get() <= 0) finish(g) }
             }
@@ -270,9 +369,20 @@ class Mouth(private val ctx: Context) {
     // ---------- Android TextToSpeech: whenever the neural voice can't say a sentence ----------
 
     private fun startFallback() {
+        // Watchdog: if Android TTS never calls onInit within 5s, mark unavailable so fallbackWaiting can never hang.
+        main.postDelayed({
+            if (fallbackState == 0) {
+                fallbackState = -1
+                problem("Android voice init timed out")
+                val waiting = synchronized(fallbackWaiting) { ArrayList(fallbackWaiting).also { fallbackWaiting.clear() } }
+                waiting.forEach { (g, _, _) -> fallbackDone("$g") }
+            }
+        }, FALLBACK_INIT_TIMEOUT_MS)
+
         try {
             fallback = TextToSpeech(ctx.applicationContext) { st ->
                 main.post {
+                    if (fallbackState == -1) return@post
                     fallbackState = if (st == TextToSpeech.SUCCESS) 1 else -1
                     if (fallbackState == 1) {
                         try {
@@ -316,5 +426,10 @@ class Mouth(private val ctx: Context) {
         if (pending.get() <= 0) finish(g)
     }
 
-    companion object { private const val TAG = "Swype/voice" }
+    companion object {
+        private const val TAG = "Swype/voice"
+        private const val SHORT_CUE_CHARS = 14
+        private const val WRITE_STALL_MS = 2_000L
+        private const val FALLBACK_INIT_TIMEOUT_MS = 5_000L
+    }
 }

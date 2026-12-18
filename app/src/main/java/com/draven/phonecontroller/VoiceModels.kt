@@ -8,6 +8,7 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
@@ -21,18 +22,28 @@ import java.util.zip.ZipInputStream
  * Offline voice models run by sherpa-onnx on the phone's CPU (no cloud service):
  *  - Silero VAD: hears when speech starts and stops (barge-in, end of turn),
  *  - Whisper base (multilingual, int8): speech to text in English and Spanish, language detected per turn,
- *  - Piper voices (VITS, int8): en_US "libritts_r" speaker 0 and es_ES "sharvard" (female speaker).
+ *  - Kokoro-82M fp32 (optional HD streaming neural voice, 24 kHz): EN af_heart (sid 3) + ES ef_dora (sid 28),
+ *  - Piper voices (VITS, int8): en_US "libritts_r" speaker 0 and es_ES "sharvard" (female speaker),
+ *    kept installed for instant ultra-short cues and seamless automatic fallback.
  *
- * Since 0.3.13, slim APKs download these models once into filesDir/models/voice/ via [ModelDownloader].
- * Optional full builds (-PbundleModels=true) still load straight from APK assets/voice/.
+ * 0.3.21: Split global lock into [sttLock], [ttsLock], and [kokoroLock] so TTS never blocks behind Whisper load.
  */
 object VoiceModels {
     const val RATE = 16000
+    const val KOKORO_RATE = 24000
+    const val KOKORO_SPEAKER_EN = 3   // af_heart
+    const val KOKORO_SPEAKER_ES = 28  // ef_dora
     private const val DIR = "voice"
     internal const val ESPEAK_STAMP = "espeak-1.13.8"
-    private val lock = Any()
+
+    private val sttLock = Any()
+    private val ttsLock = Any()
+    private val kokoroLock = Any()
+    private val espeakLock = Any()
+
     private var recognizer: OfflineRecognizer? = null
     private val tts = HashMap<String, OfflineTts>()
+    private val kokoroTts = HashMap<String, OfflineTts>()
     @Volatile var error = ""
         private set
 
@@ -75,6 +86,13 @@ object VoiceModels {
     fun hasDownloadedFiles(filesDir: File): Boolean =
         resolveVoicePaths(ModelPacks.voiceDir(filesDir)).allModelFilesPresent()
 
+    fun hasKokoroFiles(filesDir: File): Boolean {
+        val dir = ModelPacks.kokoroDir(filesDir)
+        return ModelPacks.KOKORO_REQUIRED_FILES.all { File(dir, it).let { f -> f.isFile && f.length() > 0 } }
+    }
+
+    fun kokoroReady(c: Context): Boolean = hasKokoroFiles(c.filesDir)
+
     /** Resolves APK assets (bundled build) first, then downloaded files in filesDir/models/voice/. */
     fun resolveSource(c: Context): Source? = when {
         hasBundledAssets(c) -> Source(c.assets, DIR)
@@ -104,7 +122,7 @@ object VoiceModels {
     }
 
     /** Whisper, created on first use (a second or two). Null if it can't load. */
-    fun recognizer(c: Context): OfflineRecognizer? = synchronized(lock) {
+    fun recognizer(c: Context): OfflineRecognizer? = synchronized(sttLock) {
         recognizer?.let { return it }
         val src = resolveSource(c) ?: run { error = "voice models not downloaded"; return null }
         try {
@@ -159,7 +177,7 @@ object VoiceModels {
     }
 
     /** Piper voice for "en" or "es". Null if it can't load (the caller then uses Android's TTS). */
-    fun voice(c: Context, lang: String): OfflineTts? = synchronized(lock) {
+    fun voice(c: Context, lang: String): OfflineTts? = synchronized(ttsLock) {
         val l = if (lang == "es") "es" else "en"
         tts[l]?.let { return it }
         val src = resolveSource(c) ?: run { error = "voice models not downloaded"; return null }
@@ -179,13 +197,48 @@ object VoiceModels {
         } catch (t: Throwable) { error = "voice: " + (t.message ?: t.javaClass.simpleName).take(60); null }
     }
 
+    /**
+     * Optional Kokoro-82M fp32 streaming neural voice for "en" (en-us, af_heart sid 3) or "es" (es, ef_dora sid 28).
+     * Returns null cleanly if not downloaded yet or if load fails so Mouth falls back to Piper seamlessly.
+     */
+    fun kokoroVoice(c: Context, lang: String): OfflineTts? = synchronized(kokoroLock) {
+        val l = if (lang == "es") "es" else "en"
+        kokoroTts[l]?.let { return it }
+        if (!hasKokoroFiles(c.filesDir)) return null
+        try {
+            val dir = ModelPacks.kokoroDir(c.filesDir)
+            val data = espeakDir(c) ?: return null
+            val cfg = OfflineTtsConfig(
+                model = OfflineTtsModelConfig(
+                    kokoro = OfflineTtsKokoroModelConfig(
+                        model = File(dir, "model.onnx").absolutePath,
+                        voices = File(dir, "voices.bin").absolutePath,
+                        tokens = File(dir, "tokens.txt").absolutePath,
+                        dataDir = data.absolutePath,
+                        lang = if (l == "es") "es" else "en-us",
+                        lengthScale = 1.0f,
+                    ),
+                    numThreads = threads(), debug = false, provider = "cpu",
+                ),
+                maxNumSentences = 1,
+            )
+            OfflineTts(null, cfg).also { kokoroTts[l] = it; error = "" }
+        } catch (t: Throwable) {
+            error = "kokoro: " + (t.message ?: t.javaClass.simpleName).take(60)
+            null
+        }
+    }
+
     /** Piper speaker id: the Spanish model has two speakers, 1 is the female voice that matches the English one. */
     fun speaker(lang: String) = if (lang == "es") 1 else 0
+
+    /** Kokoro fp32 speaker id: EN af_heart (3), ES ef_dora (28). */
+    fun kokoroSpeaker(lang: String) = if (lang == "es") KOKORO_SPEAKER_ES else KOKORO_SPEAKER_EN
 
     private fun threads() = Runtime.getRuntime().availableProcessors().let { if (it >= 8) 4 else 2 }
 
     /** Resolves or unpacks espeak-ng-data from downloaded voice dir, legacy files/voice, or APK assets. */
-    private fun espeakDir(c: Context): File? {
+    private fun espeakDir(c: Context): File? = synchronized(espeakLock) {
         val downloadedRoot = ModelPacks.voiceDir(c.filesDir)
         val downloadedDir = File(downloadedRoot, "espeak-ng-data")
         if (File(downloadedRoot, ESPEAK_STAMP).isFile && downloadedDir.isDirectory) return downloadedDir
@@ -223,13 +276,21 @@ object VoiceModels {
         } catch (t: Throwable) { error = "voice data: " + (t.message ?: "").take(60); null }
     }
 
-    /** Loads everything in the background so the first turn is fast. */
+    /** Loads Piper + Whisper (and Kokoro if already installed) on separate background threads so TTS never waits on Whisper. */
     fun warm(c: Context) {
         val app = c.applicationContext
         if (!ready(app)) return
-        Thread({
-            val first = if (java.util.Locale.getDefault().language == "es") "es" else "en"
-            voice(app, first); recognizer(app); voice(app, if (first == "es") "en" else "es")
-        }, "voice-warm").apply { priority = Thread.MIN_PRIORITY }.start()
+        val first = if (java.util.Locale.getDefault().language == "es") "es" else "en"
+        val other = if (first == "es") "en" else "es"
+        Thread({ voice(app, first); voice(app, other) }, "voice-warm-tts").apply { priority = Thread.MIN_PRIORITY }.start()
+        Thread({ recognizer(app) }, "voice-warm-stt").apply { priority = Thread.MIN_PRIORITY }.start()
+        if (hasKokoroFiles(app.filesDir)) warmKokoro(app)
+    }
+
+    fun warmKokoro(c: Context) {
+        val app = c.applicationContext
+        if (!hasKokoroFiles(app.filesDir)) return
+        val first = if (java.util.Locale.getDefault().language == "es") "es" else "en"
+        Thread({ kokoroVoice(app, first) }, "voice-warm-kokoro").apply { priority = Thread.MIN_PRIORITY }.start()
     }
 }

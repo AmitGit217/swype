@@ -20,6 +20,7 @@ import java.util.zip.ZipInputStream
  *  - Resumes partial downloads with HTTP Range headers on .part files
  *  - Verifies exact byte length + SHA-256 before atomic rename / zip extraction
  *  - Reuses any valid Qwen3-1.7B model already unpacked in filesDir/models/ by Swype 0.3.9-0.3.12
+ *  - Supports optional Kokoro fp32 neural voice pack (models-v2) extracted atomically to filesDir/models/kokoro/
  */
 class ModelPackEngine(
     private val filesDir: File,
@@ -39,6 +40,13 @@ class ModelPackEngine(
         return ModelPacks.VOICE_REQUIRED_FILES.all { File(dir, it).let { f -> f.isFile && f.length() > 0 } }
     }
 
+    fun isKokoroReady(pack: ModelPacks.Pack = ModelPacks.KOKORO): Boolean {
+        val dir = ModelPacks.kokoroDir(filesDir)
+        val stamp = ModelPacks.stampFile(filesDir, pack)
+        if (!stamp.isFile || stamp.readText().trim() != pack.sha256) return false
+        return ModelPacks.KOKORO_REQUIRED_FILES.all { File(dir, it).let { f -> f.isFile && f.length() > 0 } }
+    }
+
     fun isQwenReady(pack: ModelPacks.Pack = ModelPacks.QWEN): Boolean {
         val target = File(ModelPacks.modelsDir(filesDir), pack.fileName)
         if (!target.isFile || target.length() != pack.bytes) return false
@@ -51,7 +59,7 @@ class ModelPackEngine(
      * If its byte size and SHA-256 match, writes the stamp file and returns true without downloading.
      */
     fun tryReuseExisting(pack: ModelPacks.Pack): Boolean {
-        if (pack.isZip) return isVoiceReady()
+        if (pack.isZip) return if (pack.id == ModelPacks.KOKORO.id) isKokoroReady(pack) else isVoiceReady()
         if (isQwenReady(pack)) return true
         val target = File(ModelPacks.modelsDir(filesDir), pack.fileName)
         if (!target.isFile || target.length() != pack.bytes) return false
@@ -67,9 +75,12 @@ class ModelPackEngine(
 
     /** Ensures one pack is downloaded, SHA-256 verified, and installed atomically. */
     fun ensurePack(pack: ModelPacks.Pack, progress: Progress? = null) {
-        if (pack.isZip && isVoiceReady()) {
-            progress?.onProgress(pack, pack.bytes, pack.bytes, 100)
-            return
+        if (pack.isZip) {
+            val alreadyReady = if (pack.id == ModelPacks.KOKORO.id) isKokoroReady(pack) else isVoiceReady()
+            if (alreadyReady) {
+                progress?.onProgress(pack, pack.bytes, pack.bytes, 100)
+                return
+            }
         }
         if (!pack.isZip && tryReuseExisting(pack)) {
             progress?.onProgress(pack, pack.bytes, pack.bytes, 100)
@@ -93,7 +104,11 @@ class ModelPackEngine(
                     throw IOException("checksum mismatch")
                 }
                 if (pack.isZip) {
-                    extractVoiceZipAtomically(part, dir, pack)
+                    if (pack.id == ModelPacks.KOKORO.id) {
+                        extractZipPackAtomically(part, dir, "kokoro", ModelPacks.KOKORO_REQUIRED_FILES, pack)
+                    } else {
+                        extractVoiceZipAtomically(part, dir, pack)
+                    }
                     part.delete()
                 } else {
                     val target = File(dir, pack.fileName)
@@ -131,7 +146,7 @@ class ModelPackEngine(
 
         val reqBuilder = Request.Builder()
             .url(pack.url)
-            .header("User-Agent", "Swype-Android/0.3.13")
+            .header("User-Agent", "Swype-Android/0.3.22")
         if (existing > 0L) {
             reqBuilder.header("Range", "bytes=$existing-")
         }
@@ -171,6 +186,40 @@ class ModelPackEngine(
         }
     }
 
+    private fun extractZipPackAtomically(
+        zipFile: File,
+        modelsDir: File,
+        folderName: String,
+        requiredFiles: List<String>,
+        pack: ModelPacks.Pack,
+    ) {
+        val tmp = File(modelsDir, "$folderName.tmp")
+        val target = File(modelsDir, folderName)
+        val old = File(modelsDir, "$folderName.old")
+        tmp.deleteRecursively()
+        tmp.mkdirs()
+
+        unzipSafe(zipFile, tmp)
+
+        val missing = requiredFiles.filterNot { File(tmp, it).let { f -> f.isFile && f.length() > 0 } }
+        if (missing.isNotEmpty()) {
+            tmp.deleteRecursively()
+            throw IOException("$folderName pack missing: ${missing.first()}")
+        }
+
+        old.deleteRecursively()
+        if (target.exists() && !target.renameTo(old)) {
+            target.deleteRecursively()
+        }
+        if (!tmp.renameTo(target)) {
+            if (old.exists()) old.renameTo(target)
+            tmp.deleteRecursively()
+            throw IOException("couldn't install $folderName pack")
+        }
+        old.deleteRecursively()
+        ModelPacks.stampFile(filesDir, pack).writeText(pack.sha256)
+    }
+
     private fun extractVoiceZipAtomically(zipFile: File, modelsDir: File, pack: ModelPacks.Pack) {
         val tmp = File(modelsDir, "voice.tmp")
         val target = File(modelsDir, "voice")
@@ -180,7 +229,7 @@ class ModelPackEngine(
 
         unzipSafe(zipFile, tmp)
 
-        // Unpack espeak-ng-data.zip inside voice.tmp/espeak-ng-data so Piper is instant on first call.
+        // Unpack espeak-ng-data.zip inside voice.tmp/espeak-ng-data so Piper & Kokoro are instant on first call.
         val espeakZip = File(tmp, "espeak-ng-data.zip")
         if (espeakZip.isFile) {
             val espeakOut = File(tmp, "espeak-ng-data")
@@ -252,6 +301,7 @@ class ModelPackEngine(
 /**
  * App-wide coordinator for one-time model setup.
  * Downloads voice (~129 MB) first, then Qwen3-1.7B (~932 MB, skipped if already unpacked from 0.3.9-0.3.12).
+ * Once required packs are ready, optionally upgrades to Kokoro fp32 (~313 MB) in the background without blocking calls.
  */
 object ModelDownloader {
     enum class State { IDLE, DOWNLOADING, READY, ERROR }
@@ -265,7 +315,15 @@ object ModelDownloader {
     @Volatile var error: String = ""
         private set
 
+    @Volatile var kokoroState: State = State.IDLE
+        private set
+    @Volatile var kokoroPercent: Int = 0
+        private set
+    @Volatile var kokoroError: String = ""
+        private set
+
     private val lock = Any()
+    private val kokoroLock = Any()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private var lastNotifyMs = 0L
 
@@ -279,7 +337,10 @@ object ModelDownloader {
     fun statusLine(): String = when (state) {
         State.DOWNLOADING -> "Setting up ${activeLabel.ifBlank { "models" }} (once)… $percent%"
         State.ERROR -> "Model setup paused · Tap to retry"
-        else -> ""
+        else -> when (kokoroState) {
+            State.DOWNLOADING -> "Upgrading to HD voice… $kokoroPercent%"
+            else -> ""
+        }
     }
 
     fun ensureAll(c: Context) {
@@ -289,6 +350,7 @@ object ModelDownloader {
                 state = State.READY; percent = 100; error = ""; activeLabel = ""
                 notifyListeners(force = true)
             }
+            ensureKokoro(app)
             return
         }
         synchronized(lock) {
@@ -334,12 +396,55 @@ object ModelDownloader {
                 error = ""
                 activeLabel = ""
                 notifyListeners(force = true)
+                ensureKokoro(app)
             } catch (t: Throwable) {
                 state = State.ERROR
                 error = (t.message ?: t.javaClass.simpleName).take(80)
                 notifyListeners(force = true)
             }
         }, "swype-model-download").start()
+    }
+
+    /**
+     * Background download for the optional Kokoro fp32 streaming neural voice pack.
+     * Never blocks Talk or required packs; if it fails, Piper remains active automatically.
+     */
+    fun ensureKokoro(c: Context) {
+        val app = c.applicationContext
+        if (VoiceModels.hasKokoroFiles(app.filesDir)) {
+            if (kokoroState != State.READY) {
+                kokoroState = State.READY; kokoroPercent = 100; kokoroError = ""
+                notifyListeners(force = true)
+            }
+            return
+        }
+        synchronized(kokoroLock) {
+            if (kokoroState == State.DOWNLOADING) return
+            kokoroState = State.DOWNLOADING
+            kokoroPercent = 0
+            kokoroError = ""
+        }
+        notifyListeners(force = true)
+        Thread({
+            val engine = ModelPackEngine(app.filesDir)
+            try {
+                engine.ensurePack(ModelPacks.KOKORO, object : ModelPackEngine.Progress {
+                    override fun onProgress(pack: ModelPacks.Pack, downloadedBytes: Long, totalBytes: Long, pct: Int) {
+                        kokoroPercent = pct
+                        notifyListeners(force = false)
+                    }
+                })
+                kokoroState = State.READY
+                kokoroPercent = 100
+                kokoroError = ""
+                notifyListeners(force = true)
+                VoiceModels.warmKokoro(app)
+            } catch (t: Throwable) {
+                kokoroState = State.ERROR
+                kokoroError = (t.message ?: t.javaClass.simpleName).take(80)
+                notifyListeners(force = true)
+            }
+        }, "swype-kokoro-download").apply { priority = Thread.MIN_PRIORITY }.start()
     }
 
     fun retry(c: Context) {

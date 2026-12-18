@@ -163,6 +163,7 @@ class PhoneActions(private val svc: ControllerService) {
     /** Non-blocking on-device screenshot capture on API 30+ (Samsung S23+ Android 14). Returns null on older APIs or timeout. */
     private fun captureScreenBitmap(): android.graphics.Bitmap? {
         if (android.os.Build.VERSION.SDK_INT < 30) return null
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
         return try {
             val latch = CountDownLatch(1)
             var out: android.graphics.Bitmap? = null
@@ -268,6 +269,7 @@ class PhoneActions(private val svc: ControllerService) {
     }
 
     private fun gesture(stroke: GestureDescription.StrokeDescription): Boolean {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return false
         svc.overlay.passThrough(true)
         try {
             val latch = CountDownLatch(1)
