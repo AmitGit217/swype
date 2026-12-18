@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class Ears(private val ctx: Context, private val listener: Listener) {
     interface Listener {
         fun onSpeechStart() {}
+        fun onSpeechEnd() {}
         fun onPartial(text: String) {}
         fun onFinal(text: String, lang: String)
         fun onEarsError(message: String) {}
@@ -219,6 +220,7 @@ class Ears(private val ctx: Context, private val listener: Listener) {
                     vad.pop()
                     val wasAnnounced = announced
                     inSpeech = false; announced = false; speechWindows = 0; turn.clear()
+                    if (wasAnnounced) main.post { listener.onSpeechEnd() }
                     // Too short to be words, or the phone's own voice that never passed the echo guard.
                     if (seg.size < VoiceModels.RATE / 4 || !wasAnnounced) continue
                     decoder.execute {

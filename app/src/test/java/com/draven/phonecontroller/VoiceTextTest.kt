@@ -65,6 +65,22 @@ class VoiceTextTest {
         assertEquals(0f, f[0], 0f); assertEquals(0.5f, f[1], 1e-6f); assertEquals(-1f, f[2], 0f)
     }
 
+    @Test fun speculativeFirstClauseSplitsLongOpeningSentenceOnly() {
+        val chunks = VoiceText.speakChunks("Sure thing, I'll open WhatsApp and check your latest messages right now. Anything else?")
+        assertEquals(3, chunks.size)
+        assertEquals("Sure thing,", chunks[0])
+        assertTrue(VoiceText.isClauseChunk(chunks[0]))
+        assertFalse(VoiceText.isClauseChunk(chunks[1]))
+        // Short replies stay untouched.
+        assertEquals(listOf("Sure, opening WhatsApp."), VoiceText.speakChunks("Sure, opening WhatsApp."))
+    }
+
+    @Test fun forSpeechHandlesDollarsTimesUnitsMarkdownAndEsAiNames() {
+        assertEquals("Total is 25 dollars at 9 oh 5 for 50 megabytes", VoiceText.forSpeech("Total is **$25** at 9:05 for `50 MB`", "en"))
+        assertEquals("Son 25 dólares a las 8 en punto en Sámsung con Clod y Groc", VoiceText.forSpeech("• Son $25 a las 8:00 en Samsung con Claude y Grok", "es"))
+        assertEquals("120 kilómetros por hora y 2 gigas con Dreiven", VoiceText.forSpeech("120 km/h y 2 GB con Draven", "es"))
+    }
+
     @Test fun preTtsNormalizesMixedLanguageNamesAndSymbols() {
         assertEquals("Opening Whats App on Swipe", VoiceText.forSpeech("Opening WhatsApp on Swype", "en"))
         assertEquals("Abriendo Guasap en Suaip", VoiceText.forSpeech("Abriendo WhatsApp en Swype", "es"))

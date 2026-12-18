@@ -135,7 +135,10 @@ class WakeWordService : Service(), RecognitionListener, Ears.Listener {
             setState("error"); stopSelf(); return
         }
         if (VoiceModels.bundled(this)) {
-            val e = Ears(this, this).apply { partials = false }
+            val e = Ears(this, this).apply {
+                partials = false
+                lang = if (java.util.Locale.getDefault().language == "es") "es" else "en"
+            }
             if (e.start()) {
                 ears = e
                 mode = "offline"
@@ -200,7 +203,10 @@ class WakeWordService : Service(), RecognitionListener, Ears.Listener {
     }
 
     private fun check(text: String?): Boolean {
-        if (text == null || !MiniCall.heardName(text, name)) return false
+        if (pausedForCall || text == null) return false
+        val currentName = Prefs.wakeName(this).ifBlank { name }
+        if (currentName != name && currentName.isNotBlank()) { name = currentName; listeningFor = currentName }
+        if (!MiniCall.heardName(text, name)) return false
         val now = System.currentTimeMillis()
         if (now - lastWake < 4000) return true
         lastWake = now

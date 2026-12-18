@@ -47,6 +47,44 @@ object VoiceText {
 
     private val ABBREV = setOf("dr", "mr", "mrs", "ms", "sr", "sra", "st", "vs", "etc", "e.g", "i.e", "no", "p.ej", "ej")
 
+    /**
+     * Speculative first-clause chunking for minimum time-to-first-audio: if the first sentence is long (> 48 chars)
+     * and has a natural clause break (", ", " — ", " - ", ": ") between chars 16..55, split only that opening
+     * clause so Piper starts speaking in ~100 ms while the rest synthesizes behind it.
+     */
+    fun speakChunks(text: String): List<String> {
+        val sents = sentences(text)
+        if (sents.isEmpty()) return emptyList()
+        val first = sents[0]
+        if (first.length <= 48) return sents
+        val splitIdx = firstClauseBreak(first)
+        if (splitIdx < 0) return sents
+        val head = first.substring(0, splitIdx).trim()
+        val tail = first.substring(splitIdx).trim()
+        if (head.length < 10 || tail.length < 14) return sents
+        val out = ArrayList<String>(sents.size + 1)
+        out.add(head)
+        out.add(tail)
+        for (i in 1 until sents.size) out.add(sents[i])
+        return out
+    }
+
+    /** True when a chunk ends at a mid-sentence clause boundary (gets a shorter comma breath, not a full stop). */
+    fun isClauseChunk(chunk: String): Boolean {
+        val s = chunk.trimEnd()
+        return s.endsWith(",") || s.endsWith(":") || s.endsWith("—") || s.endsWith("-")
+    }
+
+    private fun firstClauseBreak(s: String): Int {
+        val maxEnd = minOf(56, s.length - 14)
+        if (maxEnd < 16) return -1
+        for (sep in listOf(", ", " — ", " - ", ": ")) {
+            val idx = s.indexOf(sep, 9)
+            if (idx in 9..maxEnd) return idx + sep.trimEnd().length
+        }
+        return -1
+    }
+
     private fun cutLong(s: String, max: Int = 180): List<String> {
         if (s.length <= max) return listOf(s)
         val parts = ArrayList<String>()
@@ -101,16 +139,32 @@ object VoiceText {
         var s = text.trim()
         if (s.isEmpty()) return s
         val es = lang == "es"
-        // Symbols with numbers first ("€55", "55€", "85%", "22°C").
-        s = s.replace(Regex("€\\s*(\\d+(?:[.,]\\d+)?)"), "$1 euros")
-        s = s.replace(Regex("(\\d+(?:[.,]\\d+)?)\\s*€"), "$1 euros")
-        s = s.replace(Regex("(\\d+(?:[.,]\\d+)?)\\s*%"), if (es) "$1 por ciento" else "$1 percent")
-        s = s.replace(Regex("(\\d+(?:[.,]\\d+)?)\\s*°\\s*C\\b", RegexOption.IGNORE_CASE), if (es) "$1 grados" else "$1 degrees")
-        s = s.replace(Regex("\\s+&\\s+"), if (es) " y " else " and ")
+        // Strip markdown emphasis / code ticks / bullet dots so Piper never reads punctuation aloud.
+        s = s.replace(Regex("[`*]+"), "").replace(Regex("""(^|\s)[•·]\s*"""), "$1")
+        // Currency, units, and symbols with numbers first ("€55", "$25", "85%", "22°C", "120 km/h", "50 MB").
+        s = s.replace(Regex("""€\s*(\d+(?:[.,]\d+)?)"""), "$1 euros")
+        s = s.replace(Regex("""(\d+(?:[.,]\d+)?)\s*€"""), "$1 euros")
+        s = s.replace(Regex("""\$\s*(\d+(?:[.,]\d+)?)"""), if (es) "$1 dólares" else "$1 dollars")
+        s = s.replace(Regex("""(\d+(?:[.,]\d+)?)\s*%"""), if (es) "$1 por ciento" else "$1 percent")
+        s = s.replace(Regex("""(\d+(?:[.,]\d+)?)\s*°\s*[CF]\b""", RegexOption.IGNORE_CASE), if (es) "$1 grados" else "$1 degrees")
+        s = s.replace(Regex("""(\d+(?:[.,]\d+)?)\s*km/h\b""", RegexOption.IGNORE_CASE), if (es) "$1 kilómetros por hora" else "$1 kilometers per hour")
+        s = s.replace(Regex("""(\d+(?:[.,]\d+)?)\s*GB\b"""), if (es) "$1 gigas" else "$1 gigabytes")
+        s = s.replace(Regex("""(\d+(?:[.,]\d+)?)\s*MB\b"""), if (es) "$1 megas" else "$1 megabytes")
+        // Natural clock times ("9:05" -> "9 oh 5" / "9 y 5", "8:00" -> "8 o'clock" / "8 en punto").
+        s = s.replace(Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b""")) { m ->
+            val h = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+            val min = m.groupValues[2].toIntOrNull() ?: return@replace m.value
+            when {
+                min == 0 -> if (es) "$h en punto" else "$h o'clock"
+                min < 10 -> if (es) "$h y $min" else "$h oh $min"
+                else -> if (es) "$h y $min" else "$h $min"
+            }
+        }
+        s = s.replace(Regex("""\s+&\s+"""), if (es) " y " else " and ")
         // Mixed-language app & tech names.
         val rules = if (es) ES_SPEECH_RULES else EN_SPEECH_RULES
         for ((pat, rep) in rules) s = s.replace(pat, rep)
-        return s.replace(Regex("\\s+"), " ").trim()
+        return s.replace(Regex("""\s+"""), " ").trim()
     }
 
     private val EN_SPEECH_RULES = listOf(
@@ -140,6 +194,13 @@ object VoiceText {
         Regex("\\bTikTok\\b", RegexOption.IGNORE_CASE) to "Tic Toc",
         Regex("\\beToro\\b", RegexOption.IGNORE_CASE) to "e Toro",
         Regex("\\bS23\\+", RegexOption.IGNORE_CASE) to "S 23 Plus",
+        Regex("\\bClaude\\b", RegexOption.IGNORE_CASE) to "Clod",
+        Regex("\\bGrok\\b", RegexOption.IGNORE_CASE) to "Groc",
+        Regex("\\bDraven\\b", RegexOption.IGNORE_CASE) to "Dreiven",
+        Regex("\\bCursor\\b", RegexOption.IGNORE_CASE) to "Cúrsor",
+        Regex("\\bInstagram\\b", RegexOption.IGNORE_CASE) to "Ínstagram",
+        Regex("\\bSamsung\\b", RegexOption.IGNORE_CASE) to "Sámsung",
+        Regex("\\bAndroid\\b", RegexOption.IGNORE_CASE) to "Ándroid",
         Regex("\\bAI\\b") to "I A",
         Regex("\\bOK\\b") to "okey",
     )

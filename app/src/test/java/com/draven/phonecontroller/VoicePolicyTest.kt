@@ -137,6 +137,34 @@ class VoicePolicyTest {
         assertFalse(VoicePolicy.effectiveEchoGuard(echoGuard = false, echoGuardClearedAtMs = 1000L, nowMs = 1250L))
     }
 
+    @Test fun smoothDuckingRampsDownFastAndSwellsBackGently() {
+        assertEquals(VoicePolicy.DUCK_GAIN, VoicePolicy.nextDuckGain(1f, VoicePolicy.DUCK_GAIN), 1e-4f)
+        val step1 = VoicePolicy.nextDuckGain(VoicePolicy.DUCK_GAIN, 1f)
+        assertTrue(step1 > VoicePolicy.DUCK_GAIN && step1 < 1f)
+        val step2 = VoicePolicy.nextDuckGain(step1, 1f)
+        assertEquals(1f, step2, 1e-4f)
+        val pcm = ShortArray(100) { 10000 }
+        val ramped = VoicePolicy.applyGainRamp(pcm, 0, 100, 1f, VoicePolicy.DUCK_GAIN)
+        assertEquals(10000, ramped[0].toInt())
+        assertEquals((10000 * VoicePolicy.DUCK_GAIN).toInt(), ramped[99].toInt())
+        assertTrue(ramped[50] < ramped[0] && ramped[50] > ramped[99])
+    }
+
+    @Test fun adaptiveSentenceSpeedIsBriskForShortCuesAndWarmerForQuestions() {
+        assertTrue(VoicePolicy.sentenceSpeed("On it.", "en") > VoicePolicy.ttsSpeed("en"))
+        assertTrue(VoicePolicy.sentenceSpeed("Want me to send it?", "en") < VoicePolicy.ttsSpeed("en"))
+        assertEquals(VoicePolicy.ttsSpeed("es"), VoicePolicy.sentenceSpeed("Abriendo WhatsApp ahora mismo para ver tus mensajes.", "es"), 1e-4f)
+    }
+
+    @Test fun clauseTailIsShorterThanFullSentenceTail() {
+        val rate = 16000
+        val samples = FloatArray(rate) // 1s
+        for (i in 2000 until 4000) samples[i] = 0.5f
+        val full = VoicePolicy.shapeSentence(samples, rate, VoicePolicy.TAIL_MS)
+        val clause = VoicePolicy.shapeSentence(samples, rate, VoicePolicy.CLAUSE_TAIL_MS)
+        assertTrue(clause.size < full.size)
+    }
+
     @Test fun healthyResetWindowsIsAboutOneSecond() {
         assertTrue(VoicePolicy.HEALTHY_RESET_WINDOWS * 32 in 900..1200)
     }

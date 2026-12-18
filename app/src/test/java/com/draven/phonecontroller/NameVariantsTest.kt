@@ -55,6 +55,16 @@ class NameVariantsTest {
         assertEquals("open WhatsApp", NameVariants.stripTrailing("open WhatsApp", "Draven"))
     }
 
+    @Test fun wakeReliabilityHandlesWhisperTagsSpanishFillersAndShortAiNames() {
+        assertTrue(NameVariants.matches("[Music] Hey Draven", "Draven"))
+        assertEquals("open Chrome", NameVariants.strip("[Music] Hey Draven, open Chrome", "Draven"))
+        assertEquals("abre WhatsApp", NameVariants.strip("oye mira Draven abre WhatsApp", "Draven"))
+        assertTrue(NameVariants.matches("dreiven abre spotify", "Draven"))
+        assertTrue(NameVariants.matches("draben", "Draven"))
+        for (h in listOf("grog", "croc", "brock", "grok's")) assertTrue(h, NameVariants.matches(h, "Grok"))
+        for (h in listOf("clawed", "claud", "claude's")) assertTrue(h, NameVariants.matches(h, "Claude"))
+    }
+
     @Test fun wiredIntoMiniCall() {
         assertTrue(MiniCall.heardName("the raven", "Draven"))
         assertTrue(MiniCall.heardName("brave in scroll Instagram", "Draven"))

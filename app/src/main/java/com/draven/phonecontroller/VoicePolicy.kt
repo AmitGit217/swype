@@ -38,9 +38,25 @@ object VoicePolicy {
     const val TTS_NOISE_W = 0.85f
     /** Conversational pace: a touch quicker than read-aloud speed. */
     fun ttsSpeed(lang: String): Float = if (lang == "es") 1.08f else 1.05f
+    /** Adaptive prosody pace: brisk for short acknowledgements, slightly warmer/clearer for questions. */
+    fun sentenceSpeed(text: String, lang: String): Float {
+        val base = ttsSpeed(lang)
+        val trimmed = text.trim()
+        return when {
+            trimmed.endsWith("?") -> (base - 0.03f).coerceAtLeast(0.95f)
+            trimmed.length in 1..18 && !trimmed.contains(',') -> (base + 0.03f).coerceAtMost(1.18f)
+            else -> base
+        }
+    }
     /** Silence kept before / after each sentence (Piper pads ~50-180 ms on each side; joined, that is dead air). */
     const val LEAD_MS = 40
     const val TAIL_MS = 110
+    /** Shorter breath after a speculative first-clause split so clause 0 flows naturally into clause 1. */
+    const val CLAUSE_TAIL_MS = 45
+    /** Smooth loudspeaker ducking level (~-13 dB) while checking whether user speech is real barge-in. */
+    const val DUCK_GAIN = 0.22f
+    /** Per-50ms-slice gain step when restoring volume after a false alarm (2 slices = ~100 ms smooth swell). */
+    const val UNDUCK_STEP = 0.42f
     /** Short fades so a sentence never starts or stops with a click. */
     const val FADE_IN_MS = 6
     const val FADE_OUT_MS = 8
@@ -50,13 +66,13 @@ object VoicePolicy {
      * Trims a synthesized sentence to [LEAD_MS] of silence before the voice and [TAIL_MS] after it (a natural
      * breath between sentences, not a long robotic pause) and fades its edges in / out. Silent input is returned as is.
      */
-    fun shapeSentence(samples: FloatArray, rate: Int): FloatArray {
+    fun shapeSentence(samples: FloatArray, rate: Int, tailMs: Int = TAIL_MS): FloatArray {
         if (samples.isEmpty() || rate <= 0) return samples
         var first = -1; var last = -1
         for (i in samples.indices) if (abs(samples[i]) > EDGE_THRESHOLD) { if (first < 0) first = i; last = i }
         if (first < 0) return samples
         val from = (first - LEAD_MS * rate / 1000).coerceAtLeast(0)
-        val to = (last + 1 + TAIL_MS * rate / 1000).coerceAtMost(samples.size)
+        val to = (last + 1 + tailMs.coerceAtLeast(0) * rate / 1000).coerceAtMost(samples.size)
         val out = samples.copyOfRange(from, to)
         val fi = minOf(FADE_IN_MS * rate / 1000, out.size / 2)
         val fo = minOf(FADE_OUT_MS * rate / 1000, out.size / 2)
@@ -78,6 +94,25 @@ object VoicePolicy {
     fun toPcm16(samples: FloatArray, gain: Float = 1f): ShortArray = ShortArray(samples.size) {
         val v = (samples[it] * gain).coerceIn(-1f, 1f)
         (v * 32767f).roundToInt().toShort()
+    }
+
+    /** Next slice's target gain for smooth ducking: ducks quickly (1 slice), swells back gently (~2 slices). */
+    fun nextDuckGain(current: Float, target: Float): Float {
+        if (abs(target - current) < 0.01f) return target
+        return if (target < current) target else (current + UNDUCK_STEP).coerceAtMost(target)
+    }
+
+    /** Applies a click-free linear gain ramp across a PCM16 slice [off, off + len). */
+    fun applyGainRamp(pcm: ShortArray, off: Int, len: Int, fromGain: Float, toGain: Float): ShortArray {
+        val n = minOf(len, (pcm.size - off).coerceAtLeast(0))
+        val out = ShortArray(n)
+        if (n == 0) return out
+        val denom = (n - 1).coerceAtLeast(1).toFloat()
+        for (i in 0 until n) {
+            val g = fromGain + (toGain - fromGain) * (i / denom)
+            out[i] = (pcm[off + i] * g).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+        return out
     }
 
     /** The call-stream volume to set so the voice is heard, or null to leave it. Headphones are left alone. */

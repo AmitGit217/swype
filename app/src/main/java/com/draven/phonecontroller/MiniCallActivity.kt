@@ -437,9 +437,16 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         // On the loudspeaker the "speech" is very often the phone's own voice: cutting here silenced Swype
         // after half a second, again and again. There the voice is cut only when the live captions show
         // words that aren't the reply (heardPartial / heardFinal).
-        if (speakingText.isNotEmpty()) { if (VoicePolicy.cutOnSpeechStart(headphones())) bargeIn() else return }
+        if (speakingText.isNotEmpty()) {
+            if (VoicePolicy.cutOnSpeechStart(headphones())) bargeIn()
+            else { mouth.duck(true); return }
+        }
         orbState("hearing")
         if (!resumed) ControllerService.instance?.overlay?.act("👂", "")
+    }
+
+    override fun onSpeechEnd() {
+        if (!ended && speakingText.isNotEmpty()) mouth.duck(false)
     }
 
     override fun onPartial(text: String) { heardPartial(text) }

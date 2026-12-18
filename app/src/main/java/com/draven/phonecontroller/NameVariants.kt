@@ -13,7 +13,18 @@ package com.draven.phonecontroller
  */
 object NameVariants {
     /** Words that may come before the name and are dropped with it. */
-    val FILLERS = setOf("hey", "hi", "ok", "okay", "oye", "the", "a", "hello", "hola", "ey", "oi", "yo", "mini", "el", "la", "so", "um", "uh", "eh", "please")
+    val FILLERS = setOf(
+        "hey", "hi", "ok", "okay", "alright", "oye", "mira", "dime", "escucha", "buenas",
+        "the", "a", "hello", "hola", "ey", "oi", "yo", "mini", "el", "la", "so", "um", "uh", "eh", "please"
+    )
+
+    /** High-frequency Whisper EN/ES phonetic spellings for short/foreign AI names that fall below the 5-char soft-edit gate. */
+    private val KNOWN_ALIASES = mapOf(
+        "grok" to listOf("grog", "croc", "crock", "brock", "grox", "grok's"),
+        "claude" to listOf("cloud", "clod", "clawed", "claud", "clot", "claude's"),
+        "draven" to listOf("dreiven", "draben", "dravin", "traven", "raven"),
+        "swype" to listOf("swipe", "suaip", "swaip"),
+    )
 
     private fun clean(s: String) = java.text.Normalizer.normalize(s.lowercase(), java.text.Normalizer.Form.NFD)
         .replace(Regex("\\p{M}+"), "").replace(Regex("[^a-z' ]"), " ").replace(Regex("\\s+"), " ").trim()
@@ -144,6 +155,9 @@ object NameVariants {
         exact.add(full)
         val compact = words.joinToString("")
         if (compact.length >= 5 && !isV(compact[0]) && !isV(compact[1])) key(listOf(compact.drop(1))).takeIf { it.length >= 4 }?.let { exact.add(it) }
+        KNOWN_ALIASES[compact]?.forEach { alias ->
+            key(alias.split(' ')).takeIf { it.length >= 3 }?.let { exact.add(it) }
+        }
         for (v in variants(name)) {
             val vw = v.split(' ')
             if (vw.first() in FILLERS) continue
@@ -163,7 +177,7 @@ object NameVariants {
     }
 
     private fun tokens(heard: String): List<Pair<String, String>> =
-        heard.trim().split(Regex("\\s+")).filter { it.isNotBlank() }.map { it to clean(it).replace(" ", "") }
+        VoiceText.clean(heard).split(Regex("""\s+""")).filter { it.isNotBlank() }.map { it to clean(it).replace(" ", "") }
 
     /** Did the recognizer hear the name, exactly or as a sound-alike? */
     fun matches(heard: String, name: String): Boolean {

@@ -54,6 +54,9 @@ class Mouth(private val ctx: Context) {
         private set
     /** Live [0, 1] playback energy for animating the call orb (called on main thread). */
     @Volatile var onAudioLevel: ((Float) -> Unit)? = null
+    /** Smooth full-duplex ducking target (1f normal, VoicePolicy.DUCK_GAIN while user starts speaking). */
+    @Volatile private var duckTarget = 1f
+    private var duckGain = 1f
 
     private var fallback: TextToSpeech? = null
     @Volatile private var fallbackState = 0 // 0 starting, 1 ready, -1 unavailable
@@ -70,7 +73,7 @@ class Mouth(private val ctx: Context) {
         stopInternal()
         lang = if (language == "es") "es" else "en"
         onDone = done
-        val parts = VoiceText.sentences(text)
+        val parts = VoiceText.speakChunks(text)
         if (parts.isEmpty()) { finish(gen); return }
         speaking = true
         routeChecksLeft = 6
@@ -89,6 +92,11 @@ class Mouth(private val ctx: Context) {
         parts.forEach { sentences.put(gen to it) }
     }
 
+    /** Smoothly lowers (or restores) loudspeaker playback gain on potential barge-in without cutting the sentence. */
+    fun duck(ducked: Boolean) {
+        duckTarget = if (ducked) VoicePolicy.DUCK_GAIN else 1f
+    }
+
     /** Stops the voice now. Returns the sentences it had not finished saying (to resume after a false alarm). */
     fun stop(): String {
         val left = synchronized(unsaid) { unsaid.joinToString(" ") }
@@ -100,6 +108,7 @@ class Mouth(private val ctx: Context) {
     private fun stopInternal() {
         gen++
         speaking = false
+        duckTarget = 1f
         pending.set(0)
         sentences.clear(); audio.clear()
         synchronized(unsaid) { unsaid.clear() }
@@ -131,13 +140,14 @@ class Mouth(private val ctx: Context) {
             if (tts == null) { problem("neural voice not loaded: " + VoiceModels.error); toFallback(g, s, l); continue }
             try {
                 val spokenText = VoiceText.forSpeech(s, l)
-                val out = tts.generate(spokenText, VoiceModels.speaker(l), VoicePolicy.ttsSpeed(l))
+                val out = tts.generate(spokenText, VoiceModels.speaker(l), VoicePolicy.sentenceSpeed(s, l))
                 if (g != gen) continue
                 if (VoicePolicy.isSilent(out.samples)) { problem("neural voice gave silence for: " + s.take(30)); toFallback(g, s, l); continue }
                 val rate = if (out.sampleRate > 0) out.sampleRate else tts.sampleRate()
                 engine = "neural"
-                // 0.3.11: natural breath-sized gaps between sentences and click-free edges.
-                audio.put(Triple(g, VoicePolicy.shapeSentence(out.samples, rate), rate))
+                // Natural breath-sized gaps (shorter for speculative first-clause breaks) and click-free edges.
+                val tailMs = if (VoiceText.isClauseChunk(s)) VoicePolicy.CLAUSE_TAIL_MS else VoicePolicy.TAIL_MS
+                audio.put(Triple(g, VoicePolicy.shapeSentence(out.samples, rate, tailMs), rate))
             } catch (t: Throwable) {
                 problem("neural voice failed", t)
                 toFallback(g, s, l)
@@ -191,22 +201,30 @@ class Mouth(private val ctx: Context) {
                     // Flush on playLoop's own thread so playbackHeadPosition and written always start at 0 together.
                     try { t.pause(); t.flush() } catch (_: Throwable) { }
                     written = 0L
+                    duckGain = duckTarget
                     lastPlayedGen = g
                 }
                 val pcm = VoicePolicy.toPcm16(samples, VoicePolicy.speakerGain(samples))
                 if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
-                // Write in small slices so a barge-in stops within ~50 ms.
+                // Write in small slices so a barge-in ducks or stops within ~50 ms.
                 var off = 0
                 val slice = rate / 20
                 while (off < pcm.size && g == gen && alive) {
                     val n = minOf(slice, pcm.size - off)
+                    val nextGain = VoicePolicy.nextDuckGain(duckGain, duckTarget)
                     val cb = onAudioLevel
                     if (cb != null && g == gen) {
                         val endIdx = minOf(off + n, samples.size)
-                        val lvl = if (off < endIdx) VoicePolicy.rmsLevel(samples.copyOfRange(off, endIdx)) else 0f
+                        val lvl = if (off < endIdx) VoicePolicy.rmsLevel(samples.copyOfRange(off, endIdx)) * nextGain else 0f
                         main.post { if (g == gen) cb.invoke(lvl) }
                     }
-                    val w = t.write(pcm, off, n, AudioTrack.WRITE_BLOCKING)
+                    val w = if (duckGain == 1f && nextGain == 1f) {
+                        t.write(pcm, off, n, AudioTrack.WRITE_BLOCKING)
+                    } else {
+                        val ramped = VoicePolicy.applyGainRamp(pcm, off, n, duckGain, nextGain)
+                        t.write(ramped, 0, ramped.size, AudioTrack.WRITE_BLOCKING)
+                    }
+                    duckGain = nextGain
                     if (w < 0) throw IllegalStateException("audio write error $w")
                     if (w == 0) break
                     off += w
