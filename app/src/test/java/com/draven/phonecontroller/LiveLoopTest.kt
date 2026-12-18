@@ -101,4 +101,25 @@ class LiveLoopTest {
         assertEquals("🚀", LiveLoop.icon(Step.Open("Chrome")))
         assertTrue(LiveLoop.short(Step.Tap("a very long label that goes on and on")).length <= 18)
     }
+
+    @Test fun watchAndActRecoveryPolicyIsSafeAndBounded() {
+        assertTrue(LiveLoop.canReplan(Step.Tap("Send"), risky = false))
+        assertFalse(LiveLoop.canReplan(Step.Tap("Send"), risky = true))
+        assertTrue(LiveLoop.canReplan(Step.Type("hi", null), risky = false))
+        assertFalse(LiveLoop.canReplan(Step.Back, risky = false))
+
+        val failedTap = Step.Tap("Settings")
+        val tried = setOf(failedTap.describe(), Step.Scroll(true).describe())
+        val filtered = LiveLoop.filterRecoverySteps(
+            failed = failedTap,
+            candidates = listOf(Step.Scroll(true), Step.Tap("Ajustes"), Step.Home, Step.Tap("Wi-Fi"), Step.Back),
+            tried = tried,
+            maxSteps = 2,
+        )
+        assertEquals(listOf(Step.Tap("Ajustes"), Step.Tap("Wi-Fi")), filtered)
+
+        assertTrue(LiveLoop.shouldRetryOriginalAfterRecovery(failedTap, listOf(Step.Scroll(true))))
+        assertFalse(LiveLoop.shouldRetryOriginalAfterRecovery(failedTap, listOf(Step.Tap("Ajustes"))))
+        assertTrue(LiveLoop.shouldRetryOriginalAfterRecovery(Step.Type("hi", null), listOf(Step.Tap("Message"))))
+    }
 }

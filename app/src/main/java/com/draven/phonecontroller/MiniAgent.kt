@@ -36,6 +36,46 @@ class MiniAgent(private val svc: ControllerService) {
         Prefs.setMiniSkills(svc, MiniQueue.skillsJson(list.takeLast(100)))
     }
 
+    fun memory(): PhoneMemoryState = PhoneMemoryState.fromJson(Prefs.phoneMemory(svc))
+    private fun saveMemory(m: PhoneMemoryState) { Prefs.setPhoneMemory(svc, m.toJson()) }
+
+    fun memoryHint(utterance: String): String? = PhoneMemory.promptHint(memory(), utterance)
+
+    /** Handles an explicit offline memory command ("remember mom is Maria on WhatsApp", "save shortcut ..."). */
+    fun handleMemoryCommand(cmd: MemoryCommand, lang: String): String {
+        return synchronized(lock) {
+            val (next, reply) = PhoneMemory.applyCommand(memory(), cmd, lang, System.currentTimeMillis())
+            saveMemory(next)
+            StepLog.add("🧠 " + name() + " memory: " + reply)
+            reply
+        }
+    }
+
+    /** Auto-learns frequent apps, contacts, phrases, and repeated shortcuts after a verified local run. */
+    fun onLocalTaskVerified(utterance: String, script: String) {
+        synchronized(lock) {
+            val cur = memory()
+            val next = PhoneMemory.recordVerifiedTask(cur, utterance, script, System.currentTimeMillis())
+            if (next != cur) saveMemory(next)
+        }
+    }
+
+    /** Offline plan resolution: personal shortcuts -> taught skills & planner, with contact alias expansion. */
+    fun planOffline(task: String): MiniPlan {
+        val mem = memory()
+        PhoneMemory.matchShortcut(mem, task)?.let { sc ->
+            val expanded = PhoneMemory.expandScript(mem, sc.script)
+            return MiniPlan.Run(expanded, "shortcut:" + sc.trigger)
+        }
+        val expandedTask = PhoneMemory.expandScript(mem, task)
+        val plan = MiniBrains.plan(expandedTask, skills())
+        return if (plan is MiniPlan.Run) {
+            plan.copy(script = PhoneMemory.expandScript(mem, plan.script))
+        } else plan
+    }
+
+    fun canRunOffline(task: String): Boolean = planOffline(task) is MiniPlan.Run
+
     /** The connected bot finished a remote run_task. Learn it for the latest handed-off request when it worked offline-runnably. */
     fun onBotTaskDone(steps: String, result: String) {
         synchronized(lock) {
@@ -105,7 +145,7 @@ class MiniAgent(private val svc: ControllerService) {
             .put("offline", true).put("profile", Prefs.miniProfile(svc)).put("skills", JSONArray(skills().map { it.toJson() }))
             .put("jobs", JSONArray(js.takeLast(25).map { it.toJson() }))
             .put("for_bot", JSONArray(js.filter { it.status == Job.FOR_BOT }.map { it.toJson() }))
-            .put("running", currentJob ?: JSONObject.NULL)
+            .put("running", currentJob ?: JSONObject.NULL).put("memory", memory().summaryJson())
     }
 
     /** The bot took the tasks kept for it: mark them so they are not pushed again. */
@@ -125,9 +165,10 @@ class MiniAgent(private val svc: ControllerService) {
      * mini agent can do it alone; otherwise uses the phone's own model if one is set, or keeps it for the bot.
      */
     fun ask(task: String, source: String): String {
-        val plan = MiniBrains.plan(task, skills())
+        val plan = planOffline(task)
         if (plan is MiniPlan.Run) {
             if (plan.via.startsWith("skill:")) StepLog.add("🧠 " + name() + " · skill \"" + plan.via.removePrefix("skill:") + "\"")
+            else if (plan.via.startsWith("shortcut:")) StepLog.add("⚡ " + name() + " · shortcut \"" + plan.via.removePrefix("shortcut:") + "\"")
             return if (svc.runTask(plan.script, source)) "running" else "busy"
         }
         if (Prefs.model(svc).provider != Provider.DEMO) return if (svc.runTask(task, source)) "running" else "busy"
@@ -150,7 +191,7 @@ class MiniAgent(private val svc: ControllerService) {
      * [askOnPhone] did with it.
      */
     fun redirectOnPhone(task: String, source: String): String {
-        val plan = MiniBrains.plan(task, skills())
+        val plan = planOffline(task)
         if (plan is MiniPlan.Run && svc.redirectTask(plan.script, source)) {
             StepLog.add("↪ " + name() + " changed course: " + task.take(60))
             return "redirected"
@@ -160,9 +201,10 @@ class MiniAgent(private val svc: ControllerService) {
     }
 
     fun askOnPhone(task: String, source: String): String {
-        val plan = MiniBrains.plan(task, skills())
+        val plan = planOffline(task)
         if (plan is MiniPlan.Run) {
             if (plan.via.startsWith("skill:")) StepLog.add("🧠 " + name() + " · skill \"" + plan.via.removePrefix("skill:") + "\"")
+            else if (plan.via.startsWith("shortcut:")) StepLog.add("⚡ " + name() + " · shortcut \"" + plan.via.removePrefix("shortcut:") + "\"")
             return if (svc.runTask(plan.script, source)) "running" else "busy"
         }
         rememberForLearning(task)

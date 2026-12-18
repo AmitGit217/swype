@@ -143,7 +143,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     /** Can the mini run this on the phone itself (taught skill or exact command)? */
     private fun phoneCanRun(t: String): Boolean {
         val svc = ControllerService.instance ?: return false
-        return try { MiniBrains.plan(t, svc.mini.skills()) is MiniPlan.Run } catch (_: Exception) { false }
+        return try { svc.mini.canRunOffline(t) } catch (_: Exception) { false }
     }
 
     /** Commands the mini would run if Accessibility were on. */
@@ -647,6 +647,28 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         val text = clean(raw)
         if (text.isBlank()) { speak("Yes? I'm listening.") { listen() }; return }
         if (callTaskRunning()) { whileRunning(text); return }
+        val memCmd = PhoneMemory.parseCommand(text)?.takeUnless { cmd ->
+            // Bare "delete/remove X" is a normal phone request unless X is something Swype remembers.
+            cmd is MemoryCommand.Forget && !PhoneMemory.shouldHandleForget(
+                try {
+                    ControllerService.instance?.mini?.memory() ?: PhoneMemoryState.fromJson(Prefs.phoneMemory(this))
+                } catch (_: Exception) { PhoneMemoryState.EMPTY },
+                text, cmd)
+        }
+        memCmd?.let { cmd ->
+            val lang = talkLang()
+            val svc = ControllerService.instance
+            val reply = if (svc != null) {
+                svc.mini.handleMemoryCommand(cmd, lang)
+            } else {
+                val (next, msg) = PhoneMemory.applyCommand(PhoneMemoryState.fromJson(Prefs.phoneMemory(this)), cmd, lang, System.currentTimeMillis())
+                Prefs.setPhoneMemory(this, next.toJson())
+                msg
+            }
+            talk.noteReply(reply)
+            speak(reply, lang) { listen() }
+            return
+        }
         val canRun = phoneCanRun(text) || (ControllerService.instance == null && looksLikeCommand(text))
         val out = talk.respond(text, mini(), bot(), canRun, Prefs.miniProfile(this),
             modelReady = LocalModel.isReady(), aiConnected = aiConnected())
@@ -690,7 +712,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
      * dead air, never a step-by-step readout; the end is said like a person ("There you go.", "Listo.").
      * You can stop or correct it at any time.
      */
-    private fun startCallTask(task: String) {
+    private fun startCallTask(task: String, spokenUtterance: String? = null) {
         val svc = ControllerService.instance ?: return
         val connected = Prefs.remote(this) && ControllerService.remoteState == "connected"
         val outcome = svc.mini.askOnPhone(task, "call")
@@ -706,6 +728,9 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             while (svc.isBusy() && svc.taskCount == number && System.currentTimeMillis() - start < 180_000) Thread.sleep(60)
             if (svc.taskCount != number) return@Thread
             val result = svc.lastResult
+            if (result.startsWith("✓") && !spokenUtterance.isNullOrBlank()) {
+                try { svc.mini.onLocalTaskVerified(spokenUtterance, task) } catch (_: Exception) { }
+            }
             val readOnly = Planner.plan(svc.lastTask).let { s -> s.isNotEmpty() && s.all { it is Step.ReadScreen } }
             val said = if (readOnly && result.startsWith("✓")) {
                 val screen = try { PhoneActions(svc).readScreen() } catch (_: Exception) { "" }
@@ -833,14 +858,21 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         Thread({
             var screenCtx: String? = null
             var appCtx: String? = null
-            if (LocalModel.needsScreenContext(text)) {
-                val svc = ControllerService.instance
-                if (svc != null) {
-                    val compact = try { LocalModel.compactElements(svc.watch.elements()) } catch (_: Exception) { "" }
-                    if (compact.isNotBlank()) {
-                        screenCtx = compact
-                        appCtx = try { PhoneActions(svc).foregroundAppLabel() } catch (_: Exception) { null }
-                    }
+            val svc = ControllerService.instance
+            val memHint = try {
+                svc?.mini?.memoryHint(text)
+                    ?: PhoneMemory.promptHint(PhoneMemoryState.fromJson(Prefs.phoneMemory(this)), text)
+            } catch (_: Exception) { null }
+            if (LocalModel.needsScreenContext(text) && svc != null) {
+                val dm = resources.displayMetrics
+                val pa = PhoneActions(svc)
+                val focused = try { pa.focusedInput()?.bounds?.let { RectBox(it.left, it.top, it.right, it.bottom) } } catch (_: Exception) { null }
+                val compact = try {
+                    LocalModel.compactElements(svc.watch.elements(), screenW = dm.widthPixels, screenH = dm.heightPixels, focusedField = focused)
+                } catch (_: Exception) { "" }
+                if (compact.isNotBlank()) {
+                    screenCtx = compact
+                    appCtx = try { pa.foregroundAppLabel() } catch (_: Exception) { null }
                 }
             }
             LocalModel.decideStream(mini(), bot(), history, text, lang, screenCtx, appCtx,
@@ -858,7 +890,8 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
                         if (spoke && d is ModelActions.Decision.Say) talk.noteReply(d.text)
                         if (!spoke) decided(text, lang, d, out.say)
                     }
-                })
+                },
+                memoryHint = memHint)
         }, "mini-model").start()
     }
 
@@ -876,7 +909,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         when (d) {
             is ModelActions.Decision.Act -> {
                 if (ControllerService.instance == null) speak(MiniCall.reply("no_controller", "", bot(), false, lang), lang) { listen() }
-                else startCallTask(d.script)
+                else startCallTask(d.script, spokenUtterance = text)
             }
             is ModelActions.Decision.Big -> sendBig(d.task.ifBlank { text }, lang)
             is ModelActions.Decision.Screen -> answerScreen(lang)
@@ -888,8 +921,17 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
 
     /** Prepares the bundled model in the background: copies it out of the APK once, then loads it. No user action. */
     private fun warmModel() {
-        if (LocalModel.isReady() || LocalModel.loading || LocalModel.preparing) return
-        Thread({ LocalModel.load(this) }, "mini-model-load").start()
+        val m = mini()
+        val b = bot()
+        val l = talkLang()
+        if (LocalModel.isReady()) {
+            Thread({ LocalModel.warmUp(m, b, l, actions = true) }, "mini-model-warm").start()
+            return
+        }
+        if (LocalModel.loading || LocalModel.preparing) return
+        Thread({
+            if (LocalModel.load(this)) LocalModel.warmUp(m, b, l, actions = true)
+        }, "mini-model-load").start()
     }
 
     private fun accessibilityOff(es: Boolean) = if (es)

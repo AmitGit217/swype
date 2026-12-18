@@ -66,6 +66,7 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             if (!stopped && result.startsWith("✓")) {
                 state.status = TaskStatus.COMPLETED
                 if (unverified > 0) result = "✓ Done · " + unverified + " step" + (if (unverified == 1) "" else "s") + " not confirmed on screen"
+                else if (chainDone.isNotEmpty()) try { svc.mini.onLocalTaskVerified(objective, objective) } catch (_: Exception) { }
             }
         } catch (e: InterruptedException) {
             result = "■ Stopped"
@@ -197,7 +198,14 @@ class Runner(private val svc: ControllerService, private val task: String, priva
         return null
     }
 
-    /** One action: newest screen, send, wait for the screen to react, check it, retry or replan once when safe. */
+    private sealed class ReplanResult {
+        object Recovered : ReplanResult()
+        object Cancelled : ReplanResult()
+        data class Failed(val msg: String) : ReplanResult()
+        object Unavailable : ReplanResult()
+    }
+
+    /** One action: newest screen, send, wait for the screen to react, check it, retry or replan when safe. */
     private fun execLocal(s: Step, allowReplan: Boolean = true): String? {
         var attempt = 0
         while (true) {
@@ -205,8 +213,13 @@ class Runner(private val svc: ControllerService, private val task: String, priva
             val out = sendOnce(s)
             when (out) {
                 is Sent.Error -> {
-                    if (allowReplan && s is Step.Tap) {
-                        replanLocal(s, out.msg)?.let { return it }
+                    if (allowReplan && LiveLoop.canReplan(s, risky = false)) {
+                        when (val r = replanLocal(s, out.msg)) {
+                            ReplanResult.Recovered -> return null
+                            ReplanResult.Cancelled -> return CANCELLED
+                            is ReplanResult.Failed -> return r.msg
+                            ReplanResult.Unavailable -> {}
+                        }
                     }
                     return out.msg
                 }
@@ -218,8 +231,14 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                         StepLog.add("  ↻ no change on screen, trying once more")
                         continue
                     }
-                    if (allowReplan && s is Step.Tap && !out.risky) {
-                        replanLocal(s, "tap sent but screen did not change")?.let { return it }
+                    if (allowReplan && LiveLoop.canReplan(s, out.risky)) {
+                        val why = if (s is Step.Type) "typed but field did not show text" else "tap sent but screen did not change"
+                        when (val r = replanLocal(s, why)) {
+                            ReplanResult.Recovered -> return null
+                            ReplanResult.Cancelled -> return CANCELLED
+                            is ReplanResult.Failed -> return r.msg
+                            ReplanResult.Unavailable -> {}
+                        }
                     }
                     if (s is Step.Type) return "Typed, but the field doesn't show the text"
                     if (s is Step.Open) return "\"" + s.app + "\" didn't come to the front"
@@ -232,13 +251,15 @@ class Runner(private val svc: ControllerService, private val task: String, priva
     }
 
     /**
-     * Bounded watch-and-act local recovery loop (up to 2 steps): when a tap isn't found or doesn't move
-     * the screen, read fresh labeled elements + unlabeled spatial icons and ask Qwen for recovery steps,
-     * never repeating an already-failed step and honoring safety gates + mid-task stop/redirect.
+     * Bounded watch-and-act local recovery loop (up to 2 rounds): when a tap or type isn't found or
+     * doesn't move the screen, read fresh labeled elements + unlabeled spatial icons and ask Qwen for
+     * 1-2 recovery steps, never repeating tried steps and honoring safety gates + mid-task stop/redirect.
+     * If recovery only scrolled/navigated to reveal a hidden target, immediately retries the original step
+     * on the new screen without a second LLM call.
      */
-    private fun replanLocal(failed: Step, reason: String): String? {
-        if (!LocalModel.isReady()) return null
-        val tried = HashSet<String>().apply { add(failed.describe()) }
+    private fun replanLocal(failed: Step, reason: String): ReplanResult {
+        if (!LocalModel.isReady()) return ReplanResult.Unavailable
+        val tried = LinkedHashSet<String>().apply { add(failed.describe()) }
         var lastFailed = failed.describe()
         var lastReason = reason
         val dm = svc.resources.displayMetrics
@@ -251,13 +272,12 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                 screenH = dm.heightPixels,
                 focusedField = focused,
             )
-            if (compact.isBlank()) return null
-            val recovery = LocalModel.replan(lastFailed, lastReason, compact, act.foregroundAppLabel()) ?: return null
-            val nextSteps = recovery.steps
-                .filter { it is Step.Tap || it is Step.Scroll || it is Step.Back }
-                .filter { it.describe() !in tried }
-                .take(2)
-            if (nextSteps.isEmpty()) return null
+            if (compact.isBlank()) return if (attempt == 1) ReplanResult.Unavailable else ReplanResult.Failed(lastReason)
+            val recovery = LocalModel.replan(lastFailed, lastReason, compact, act.foregroundAppLabel(), tried)
+                ?: return if (attempt == 1) ReplanResult.Unavailable else ReplanResult.Failed(lastReason)
+            val nextSteps = LiveLoop.filterRecoverySteps(failed, recovery.steps, tried, maxSteps = 2)
+            if (nextSteps.isEmpty()) return if (attempt == 1) ReplanResult.Unavailable else ReplanResult.Failed(lastReason)
+            val executed = ArrayList<Step>(nextSteps.size)
             var stepErr: String? = null
             for (next in nextSteps) {
                 checkpoint()
@@ -265,17 +285,30 @@ class Runner(private val svc: ControllerService, private val task: String, priva
                 StepLog.add("  ↻ replanning → " + next.describe())
                 svc.overlay.act(LiveLoop.icon(next), LiveLoop.short(next))
                 val err = execLocal(next, allowReplan = false)
-                if (err == CANCELLED) return CANCELLED
+                if (err == CANCELLED) return ReplanResult.Cancelled
                 if (err != null) {
                     stepErr = err
                     lastFailed = next.describe()
                     lastReason = err
                     break
                 }
+                executed.add(next)
             }
-            if (stepErr == null) return null
+            if (stepErr == null) {
+                if (LiveLoop.shouldRetryOriginalAfterRecovery(failed, executed)) {
+                    checkpoint()
+                    StepLog.add("  ↻ retrying → " + failed.describe())
+                    val retryErr = execLocal(failed, allowReplan = false)
+                    if (retryErr == CANCELLED) return ReplanResult.Cancelled
+                    if (retryErr == null) return ReplanResult.Recovered
+                    lastFailed = failed.describe()
+                    lastReason = retryErr
+                } else {
+                    return ReplanResult.Recovered
+                }
+            }
         }
-        return lastReason
+        return ReplanResult.Failed(lastReason)
     }
 
     private sealed class Sent {

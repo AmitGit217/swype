@@ -135,6 +135,9 @@ object Prefs {
     /** Requests the mini handed to the bot and has not learned yet (learning loop). */
     fun miniLearn(c: Context) = p(c).getString("miniLearn", "[]")!!
     fun setMiniLearn(c: Context, v: String) = p(c).edit().putString("miniLearn", v).apply()
+    /** 100% offline on-phone personal memory: frequent apps, contacts/aliases, phrases, and personal shortcuts (JSON). */
+    fun phoneMemory(c: Context) = p(c).getString("phoneMemory", "{}")!!
+    fun setPhoneMemory(c: Context, v: String) = p(c).edit().putString("phoneMemory", v).apply()
 
     /** On the wake name, also tap the chat app's "start voice chat" button. On by default; the bot or the user can turn it off. */
     fun wakeCall(c: Context) = p(c).getBoolean("wakeCall", true)

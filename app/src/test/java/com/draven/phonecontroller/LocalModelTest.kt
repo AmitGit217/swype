@@ -82,4 +82,18 @@ class LocalModelTest {
         assertTrue(p.contains("TAP <exact visible label>"))
         assertTrue(p.contains("NONE"))
     }
+
+    @Test fun replanPromptIncludesTriedStepsAndMultiStepJsonOption() {
+        val p = LocalModel.replanPrompt(
+            failedAction = "tap Send",
+            reason = "not found",
+            screenElements = "[1] button \"Enviar\"",
+            appLabel = "WhatsApp",
+            triedSteps = listOf("tap Send", "scroll down"),
+        )
+        assertTrue(p.contains("Already tried (do NOT repeat): tap Send, scroll down"))
+        assertTrue(p.contains("2-step JSON"))
+        val sys = LocalModel.systemPrompt("Mini Draven", "Draven", "en", null, null, emptyList(), actions = true)
+        assertTrue(sys.contains("\"steps\""))
+    }
 }

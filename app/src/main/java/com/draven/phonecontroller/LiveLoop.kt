@@ -188,6 +188,50 @@ object LiveLoop {
         return fresh * 2 > h.size
     }
 
+    /** Safe steps that can trigger local Qwen watch-and-act self-correction on failure. */
+    fun canReplan(step: Step, risky: Boolean): Boolean = when (step) {
+        is Step.Tap -> !risky
+        is Step.Type -> !risky
+        else -> false
+    }
+
+    /**
+     * Filters candidate recovery steps from Qwen so watch-and-act never repeats an already-failed step
+     * and stays strictly bounded.
+     */
+    fun filterRecoverySteps(
+        failed: Step,
+        candidates: List<Step>,
+        tried: Set<String>,
+        maxSteps: Int = 2,
+    ): List<Step> {
+        val out = ArrayList<Step>(maxSteps)
+        val seen = HashSet<String>(tried)
+        for (c in candidates) {
+            val allowed = c is Step.Tap || c is Step.Scroll || c is Step.Back || (failed is Step.Type && c is Step.Type)
+            if (!allowed) continue
+            val desc = c.describe()
+            if (seen.add(desc)) {
+                out.add(c)
+                if (out.size >= maxSteps) break
+            }
+        }
+        return out
+    }
+
+    /**
+     * True when recovery only scrolled/navigated to reveal a hidden target (no replacement tap/type ran yet),
+     * so Runner can immediately retry the original step on the fresh screen without a second LLM call.
+     */
+    fun shouldRetryOriginalAfterRecovery(failed: Step, executed: List<Step>): Boolean {
+        if (executed.isEmpty()) return false
+        return when (failed) {
+            is Step.Tap -> executed.all { it is Step.Scroll || it is Step.Back }
+            is Step.Type -> executed.all { it is Step.Scroll || it is Step.Back || it is Step.Tap }
+            else -> false
+        }
+    }
+
     const val MAX_RETRIES = 1
     /** How long a target may take to appear on the live screen before a tap gives up. */
     const val FIND_WAIT_MS = 4000L

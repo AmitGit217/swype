@@ -134,8 +134,8 @@ object LocalModel {
      * With [actions] the reply may be one action line (see [ModelActions]); by default only talk, as before.
      */
     fun answer(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
-               actions: Boolean = false): String? =
-        raw(mini, bot, history, user, lang, screen, appLabel, actions)?.let { HumanTouch.humanize(clean(it)) }?.ifBlank { null }
+               actions: Boolean = false, memoryHint: String? = null): String? =
+        raw(mini, bot, history, user, lang, screen, appLabel, actions, memoryHint)?.let { HumanTouch.humanize(clean(it)) }?.ifBlank { null }
 
     /** Closes the persistent warm Qwen conversation (e.g. on call end or error). */
     fun resetSession() {
@@ -159,11 +159,12 @@ object LocalModel {
     }
 
     private fun acquireWarmConversation(
-        e: Engine, mini: String, bot: String, lang: String, history: List<String>, actions: Boolean
+        e: Engine, mini: String, bot: String, lang: String, history: List<String>, actions: Boolean,
+        incomingChars: Int = 0,
     ): Conversation? {
         val key = WarmSessionKey(mini, bot, lang, actions)
         val existing = warmConv
-        if (existing != null && warmTracker.shouldReuse(key)) return existing
+        if (existing != null && warmTracker.shouldReuse(key, incomingChars)) return existing
         try { existing?.close() } catch (_: Exception) { }
         warmConv = null
         warmTracker.onReset()
@@ -175,23 +176,24 @@ object LocalModel {
                 maxOutputToken = 160,
             ))
             warmConv = conv
-            warmTracker.onOpened(key)
+            warmTracker.onOpened(key, sys.length)
             conv
         } catch (_: Throwable) { null }
     }
 
     /** The model's reply as it came (lines kept), or null. Reuses the warm persistent session to cut prefill lag. */
     private fun raw(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
-                    actions: Boolean): String? {
+                    actions: Boolean, memoryHint: String? = null): String? {
         val e = engine ?: return null
         if (!e.isInitialized()) return null
         return synchronized(sessionLock) {
-            val conv = acquireWarmConversation(e, mini, bot, lang, history, actions) ?: return@synchronized null
-            val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel)
+            val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel, memoryHint)
+            val conv = acquireWarmConversation(e, mini, bot, lang, history, actions, turnMsg.length) ?: return@synchronized null
             try {
                 val msg = conv.sendMessage(turnMsg)
-                warmTracker.onTurnCompleted()
-                msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.ifBlank { null }
+                val out = msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
+                warmTracker.onTurnCompleted(turnMsg.length, out.length)
+                out.ifBlank { null }
             } catch (_: Throwable) {
                 resetSession()
                 null
@@ -204,8 +206,9 @@ object LocalModel {
      * send the task to the connected AI ([ModelActions.Decision.Big]), read the screen, or just say something.
      * Null when the model isn't ready or fails.
      */
-    fun decide(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?): ModelActions.Decision? {
-        val out = raw(mini, bot, history, user, lang, screen, appLabel, actions = true) ?: return null
+    fun decide(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
+               memoryHint: String? = null): ModelActions.Decision? {
+        val out = raw(mini, bot, history, user, lang, screen, appLabel, actions = true, memoryHint = memoryHint) ?: return null
         return ModelActions.parse(out).takeUnless { it is ModelActions.Decision.Say && it.text.isBlank() }
     }
 
@@ -215,14 +218,15 @@ object LocalModel {
      * action lines and structured JSON plans (`{...}`) are held back until complete.
      */
     fun decideStream(mini: String, bot: String, history: List<String>, user: String, lang: String, screen: String?, appLabel: String?,
-                     onSpeech: (String) -> Unit, onDone: (ModelActions.Decision?, Boolean) -> Unit) {
+                     onSpeech: (String) -> Unit, onDone: (ModelActions.Decision?, Boolean) -> Unit,
+                     memoryHint: String? = null) {
         val e = engine
         if (e == null || !e.isInitialized()) { onDone(null, false); return }
+        val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel, memoryHint)
         val conv = synchronized(sessionLock) {
-            acquireWarmConversation(e, mini, bot, lang, history, actions = true)
+            acquireWarmConversation(e, mini, bot, lang, history, actions = true, incomingChars = turnMsg.length)
         }
         if (conv == null) { onDone(null, false); return }
-        val turnMsg = WarmSessionTracker.formatTurnMessage(user, screen, appLabel)
         val full = StringBuilder()
         var spokenUpTo = 0
         var talk: Boolean? = null // null until the first token shows whether this is an action line or JSON plan
@@ -251,7 +255,7 @@ object LocalModel {
                     }
                 }
                 override fun onDone() {
-                    synchronized(sessionLock) { warmTracker.onTurnCompleted() }
+                    synchronized(sessionLock) { warmTracker.onTurnCompleted(turnMsg.length, full.length) }
                     val visible = clean(full.toString())
                     if (talk == true) {
                         val rest = visible.substring(minOf(spokenUpTo, visible.length)).trim()
@@ -278,6 +282,7 @@ object LocalModel {
             sb.append("Reply in ONE of two ways.\n")
             sb.append("1) If the user wants something done on the phone, reply with exactly one action line and nothing else:\n")
             sb.append("OPEN <app>\nSCROLL DOWN\nSCROLL UP\nOPEN_SCROLL <app>\nTAP <label>\nTYPE <text>\nBACK\nHOME\nSEARCH <query>\nSEARCH <query> IN <app>\n")
+            sb.append("For a 2-4 step phone chain, reply with compact JSON: {\"steps\":[{\"action\":\"open\",\"app\":\"WhatsApp\"},{\"action\":\"tap\",\"label\":\"Ana\"}]}\n")
             sb.append("If the user asks you to see, look at, read or describe the screen, reply with exactly SCREEN and nothing else.\n")
             sb.append("If the task needs several steps or big work (sending messages, writing, research, translation, shopping, booking), ")
             sb.append("reply with exactly BIG followed by the whole task, and ").append(bot).append(" will do it.\n")
@@ -398,33 +403,46 @@ object LocalModel {
         return compactItems(items, max)
     }
 
-    /** System prompt for 1-shot local recovery when a tap wasn't found or didn't change the screen (0.3.12). */
-    fun replanPrompt(failedAction: String, reason: String, screenElements: String, appLabel: String?): String {
+    /** System prompt for local watch-and-act recovery when a tap or type wasn't found or didn't change the screen. */
+    fun replanPrompt(
+        failedAction: String,
+        reason: String,
+        screenElements: String,
+        appLabel: String?,
+        triedSteps: Collection<String> = emptyList(),
+    ): String {
         val sb = StringBuilder()
-        sb.append("A phone action failed and you get ONE chance to pick the right visible button or recovery step.\n")
+        sb.append("A phone action failed. Pick the best recovery step (or 2-step JSON plan) from the live screen.\n")
         sb.append("Failed action: ").append(failedAction).append("\n")
         sb.append("Reason: ").append(reason).append("\n")
         if (!appLabel.isNullOrBlank()) sb.append("Current app: ").append(appLabel).append("\n")
+        if (triedSteps.isNotEmpty()) sb.append("Already tried (do NOT repeat): ").append(triedSteps.take(4).joinToString(", ")).append("\n")
         sb.append("Visible elements on screen now: ").append(screenElements.take(800)).append("\n")
-        sb.append("Reply with EXACTLY ONE action line and nothing else:\n")
+        sb.append("Reply with ONE action line or compact 2-step JSON ({\"steps\":[...]}) and nothing else:\n")
         sb.append("TAP <exact visible label>\nSCROLL DOWN\nSCROLL UP\nBACK\nNONE\n")
-        sb.append("Pick the closest matching visible label for what the user wanted, or NONE if nothing fits.")
+        sb.append("Pick the closest matching visible label (or @x%,y% icon) for what the user wanted, or NONE if nothing fits.")
         return sb.toString()
     }
 
     /**
-     * Asks Qwen3-1.7B for one recovery step using the fresh live screen elements when a local tap fails.
-     * Returns a Decision.Act with a single recovery step, or null if the model isn't ready or says NONE.
+     * Asks Qwen3-1.7B for a 1-2 step recovery plan using the fresh live screen elements when a local step fails.
+     * Returns a Decision.Act, or null if the model isn't ready or says NONE.
      */
-    fun replan(failedAction: String, reason: String, screenElements: String, appLabel: String?): ModelActions.Decision.Act? {
+    fun replan(
+        failedAction: String,
+        reason: String,
+        screenElements: String,
+        appLabel: String?,
+        triedSteps: Collection<String> = emptyList(),
+    ): ModelActions.Decision.Act? {
         val e = engine ?: return null
         if (!e.isInitialized() || screenElements.isBlank()) return null
         return try {
-            val sys = replanPrompt(failedAction, reason, screenElements, appLabel)
+            val sys = replanPrompt(failedAction, reason, screenElements, appLabel, triedSteps)
             val conv = e.createConversation(ConversationConfig(
                 systemInstruction = Contents.of(sys),
                 thinkingConfig = ThinkingConfig(enableThinking = false),
-                maxOutputToken = 48,
+                maxOutputToken = 96,
             ))
             val rawOut = try {
                 val msg = conv.sendMessage("Pick the single best recovery action.")

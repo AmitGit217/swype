@@ -32,4 +32,23 @@ class WarmSessionTest {
         val withScreen = WarmSessionTracker.formatTurnMessage("hit send", "[1] button \"Send\"", "WhatsApp")
         assertEquals("[Screen · WhatsApp: [1] button \"Send\"]\nhit send", withScreen)
     }
+
+    @Test fun rotatesSessionBeforeKvTokenBudgetOverflows() {
+        val t = WarmSessionTracker(maxTurns = 8, maxContextTokens = 600)
+        val k = WarmSessionKey("Mini Draven", "Draven", "en", actions = true)
+        t.onOpened(k, systemPromptChars = 1050) // ~300 tokens
+        assertTrue(t.shouldReuse(k, incomingChars = 140)) // +40 +160 headroom = 500 <= 600
+        t.onTurnCompleted(userChars = 420, replyChars = 70) // +140 +12 = 452
+        assertFalse(t.shouldReuse(k, incomingChars = 350)) // +100 +160 headroom = 712 > 600 -> rotate
+        t.onReset()
+        assertEquals(0, t.estimatedTokens)
+    }
+
+    @Test fun formatsPerTurnMemoryDeltaWithoutTouchingSystemPrompt() {
+        val memOnly = WarmSessionTracker.formatTurnMessage("text mom", null, null, memoryHint = "Contacts: mom=María (WhatsApp)")
+        assertEquals("[Memory: Contacts: mom=María (WhatsApp)]\ntext mom", memOnly)
+
+        val both = WarmSessionTracker.formatTurnMessage("hit send", "[1] button \"Send\"", "WhatsApp", memoryHint = "Top apps: WhatsApp")
+        assertEquals("[Memory: Top apps: WhatsApp]\n[Screen · WhatsApp: [1] button \"Send\"]\nhit send", both)
+    }
 }
