@@ -3,6 +3,7 @@ package com.draven.phonecontroller
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
+import android.content.res.Configuration
 import org.json.JSONObject
 import android.os.Handler
 import android.os.Looper
@@ -71,6 +72,7 @@ class ControllerService : AccessibilityService() {
         Prefs.autoRemote(this)
         refreshServer()
         refreshRemote()
+        SwypeTileService.requestSync(this)
         if (Prefs.setupPending(this)) {
             Prefs.setSetupPending(this, false)
             // Bring the user straight back to the setup checklist after they flip the switch.
@@ -83,12 +85,18 @@ class ControllerService : AccessibilityService() {
         try { watch.onEvent(event) } catch (_: Exception) { }
         if (this::live.isInitialized) live.onAccessibilityEvent(event)
     }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (this::overlay.isInitialized) overlay.refreshTheme()
+    }
+
     override fun onInterrupt() { stopTask() }
 
     override fun onDestroy() {
         instance = null
         StepLog.sink = null
         stopTask()
+        SwypeTileService.requestSync(this)
         if (this::live.isInitialized) live.shutdown()
         mini.shutdown()
         server?.shutdown(); server = null
@@ -112,10 +120,11 @@ class ControllerService : AccessibilityService() {
         taskCount++
         r.start()
         main.removeCallbacks(refresher); main.postDelayed(refresher, 700)
+        SwypeTileService.requestSync(this)
         return true
     }
 
-    fun stopTask() { runner?.requestStop(); if (this::overlay.isInitialized) overlay.clearTarget() }
+    fun stopTask() { runner?.requestStop(); if (this::overlay.isInitialized) overlay.clearTarget(); SwypeTileService.requestSync(this) }
 
     /**
      * The user corrected the running task (spoke again mid-task). The runner drops its old steps and goes on
@@ -136,6 +145,7 @@ class ControllerService : AccessibilityService() {
         lastResult = r.result
         live.urgent("task", JSONObject().put("task", lastTask).put("task_number", taskCount).put("result", r.result))
         if (runner === r) runner = null
+        SwypeTileService.requestSync(this)
         main.post { mini.onTaskDone(r.result) }
         if (lastSource.endsWith(" · remote")) { val t = lastTask; val res = r.result; main.post { mini.onBotTaskDone(t, res) } }
         overlay.status(r.result)

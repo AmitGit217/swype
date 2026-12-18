@@ -52,7 +52,11 @@ class Overlay(private val svc: AccessibilityService) {
     private var statusView: TextView? = null
     private var askBox: LinearLayout? = null
     private var askText: TextView? = null
+    private var stopView: StopView? = null
+    private var confirmBtn: AnswerView? = null
+    private var cancelBtn: AnswerView? = null
     private var ink: Ink? = null
+    private var palette: OverlayTheme.Palette = OverlayTheme.forNightMode(svc.resources.configuration.uiMode)
     @Volatile private var pending: ((Boolean) -> Unit)? = null
     var onStop: (() -> Unit)? = null
     /** Current screen counter, so a highlight drawn for an older screen is hidden. */
@@ -65,47 +69,85 @@ class Overlay(private val svc: AccessibilityService) {
 
     /** Confirm / Cancel: a calm pill with a drawn rounded stroke (check green, cross red), no text glyphs. */
     private fun answerPill(confirm: Boolean, onClick: () -> Unit) = AnswerView(svc, confirm, onClick).apply {
-        background = GradientDrawable().apply {
-            setColor(if (confirm) 0x2E16A34A else 0x1FFFFFFF)
-            cornerRadius = dp(999).toFloat()
-            if (confirm) setStroke(dp(1).coerceAtLeast(1), 0x5916A34A)
+        applyPalette(palette, dp(1).coerceAtLeast(1), dp(999).toFloat())
+    }
+
+    private fun applyPaletteToViews(p: OverlayTheme.Palette) {
+        val strokePx = dp(1).coerceAtLeast(1)
+        root?.background = GradientDrawable().apply {
+            setColor(p.pillBg)
+            cornerRadius = dp(24).toFloat()
+            setStroke(strokePx, p.pillStroke)
+        }
+        iconView?.apply { tint = p.accent; invalidate() }
+        statusView?.setTextColor(p.textPrimary)
+        askText?.setTextColor(p.textPrimary)
+        stopView?.applyPalette(p)
+        confirmBtn?.applyPalette(p, strokePx, dp(999).toFloat())
+        cancelBtn?.applyPalette(p, strokePx, dp(999).toFloat())
+        ink?.applyPalette(p)
+    }
+
+    /** Re-evaluates system light/dark mode and updates all live overlay colors in place. */
+    fun refreshTheme() {
+        main.post {
+            val next = OverlayTheme.forNightMode(svc.resources.configuration.uiMode)
+            if (next != palette) {
+                palette = next
+                applyPaletteToViews(next)
+            }
         }
     }
 
     private fun ensure() {
+        val currentPalette = OverlayTheme.forNightMode(svc.resources.configuration.uiMode)
+        val themeChanged = currentPalette != palette
+        palette = currentPalette
         ensureInk()
-        if (root != null) return
+        if (root != null) {
+            if (themeChanged) applyPaletteToViews(currentPalette)
+            return
+        }
+        val strokePx = dp(1).coerceAtLeast(1)
         val r = LinearLayout(svc).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(6), dp(6), dp(6))
-            background = GradientDrawable().apply { setColor(0xF20E1116.toInt()); cornerRadius = dp(24).toFloat() }
+            background = GradientDrawable().apply {
+                setColor(palette.pillBg)
+                cornerRadius = dp(24).toFloat()
+                setStroke(strokePx, palette.pillStroke)
+            }
             elevation = dp(8).toFloat()
         }
         val row = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         // A fixed-size drawn glyph instead of an emoji: same size for every state, so the pill never jumps in width.
-        val ic = GlyphView(svc).apply { glyph = "●" }
+        val ic = GlyphView(svc).apply { glyph = "●"; tint = palette.accent }
         row.addView(ic, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(8) })
         val st = TextView(svc).apply {
-            setTextColor(0xFFF7F4EE.toInt()); textSize = 13f; maxLines = 1; maxWidth = dp(150)
+            setTextColor(palette.textPrimary); textSize = 13f; maxLines = 1; maxWidth = dp(150)
             ellipsize = android.text.TextUtils.TruncateAt.END
             try { typeface = svc.resources.getFont(R.font.inter_500) } catch (_: Exception) { }
         }
         row.addView(st, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
-        row.addView(StopView(svc) { onStop?.invoke() }, LinearLayout.LayoutParams(dp(44), dp(32)))
+        val sv = StopView(svc) { onStop?.invoke() }.apply { applyPalette(palette) }
+        row.addView(sv, LinearLayout.LayoutParams(dp(44), dp(32)))
         r.addView(row)
         val box = LinearLayout(svc).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         val at = TextView(svc).apply {
-            setTextColor(0xFFF7F4EE.toInt()); textSize = 15f; setPadding(0, dp(10), dp(6), dp(8)); maxWidth = dp(280)
+            setTextColor(palette.textPrimary); textSize = 15f; setPadding(0, dp(10), dp(6), dp(8)); maxWidth = dp(280)
             try { typeface = svc.resources.getFont(R.font.inter_600) } catch (_: Exception) { }
         }
         box.addView(at)
         val btns = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL }
-        btns.addView(answerPill(false) { answer(false) },
-            LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) })
-        btns.addView(answerPill(true) { answer(true) },
-            LinearLayout.LayoutParams(0, dp(42), 1f))
+        val cBtn = answerPill(false) { answer(false) }
+        val okBtn = answerPill(true) { answer(true) }
+        btns.addView(cBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) })
+        btns.addView(okBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         box.addView(btns)
         r.addView(box)
+        stopView = sv
+        cancelBtn = cBtn
+        confirmBtn = okBtn
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -196,8 +238,9 @@ class Overlay(private val svc: AccessibilityService) {
         main.post {
             ensure()
             iconView?.glyph = icon
-            statusView?.text = words.replace('\n', ' ').take(22)
-            statusView?.visibility = if (words.isBlank()) View.GONE else View.VISIBLE
+            val compact = OverlayTheme.formatCompactStatus(words, maxChars = 18)
+            statusView?.text = compact
+            statusView?.visibility = if (compact.isEmpty()) View.GONE else View.VISIBLE
         }
     }
 
@@ -216,7 +259,7 @@ class Overlay(private val svc: AccessibilityService) {
             ink?.let { try { wm.removeView(it) } catch (_: Exception) { } }
             motion?.stop(); motion = null
             stopScaleSpring(root)
-            root = null; params = null; iconView = null; statusView = null; askBox = null; askText = null; ink = null
+            root = null; params = null; iconView = null; statusView = null; askBox = null; askText = null; stopView = null; confirmBtn = null; cancelBtn = null; ink = null
         }
     }
 
@@ -377,11 +420,19 @@ class Overlay(private val svc: AccessibilityService) {
         private var shownAt = 0L                // when the current box started fading in
         private val ripples = ArrayList<Ripple>()
         private val trails = ArrayList<Trail>()
-        private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = ACCENT }
-        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat(); color = ACCENT }
+        private var accentColor = palette.accent
+        private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = accentColor }
+        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat(); color = accentColor }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(3).toFloat() }
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val loc = IntArray(2)
+
+        fun applyPalette(p: OverlayTheme.Palette) {
+            accentColor = p.accent
+            glow.color = accentColor
+            edge.color = accentColor
+            invalidate()
+        }
 
         fun setTarget(r: Rect?, seq: Long) {
             val now = SystemClock.uptimeMillis()
@@ -442,12 +493,12 @@ class Overlay(private val svc: AccessibilityService) {
                     val k = ((age - i * RING_GAP_MS) / RIPPLE_MS.toFloat()).coerceIn(0f, 1f)
                     if (age < i * RING_GAP_MS) continue
                     val e = HumanTouch.spring(k, damping = 5f, freq = 0.6f).coerceAtMost(1f)
-                    ring.color = ACCENT; ring.alpha = ((1f - HumanTouch.easeOut(k)) * (if (i == 0) 170 else 110)).toInt()
+                    ring.color = accentColor; ring.alpha = ((1f - HumanTouch.easeOut(k)) * (if (i == 0) 170 else 110)).toInt()
                     ring.strokeWidth = dp(if (i == 0) 2 else 1).toFloat() * 1.2f
                     canvas.drawCircle(r.x - ox, r.y - oy, dp(10) + e * dp(if (i == 0) 30 else 44), ring)
                 }
                 val k0 = (age / RIPPLE_MS.toFloat()).coerceIn(0f, 1f)
-                fill.color = ACCENT; fill.alpha = ((1f - HumanTouch.easeOut(k0)) * 70).toInt()
+                fill.color = accentColor; fill.alpha = ((1f - HumanTouch.easeOut(k0)) * 70).toInt()
                 canvas.drawCircle(r.x - ox, r.y - oy, dp(14) * (1f - 0.35f * HumanTouch.easeOut(k0)), fill)
                 again = true
             }
@@ -462,7 +513,7 @@ class Overlay(private val svc: AccessibilityService) {
                 for (j in 0 until 8) {
                     val t = (head - j * 0.035f).coerceAtLeast(0f)
                     val (x, y) = tr.sw.at(t)
-                    fill.color = ACCENT
+                    fill.color = accentColor
                     fill.alpha = ((1f - fadeK) * (1f - j / 8f) * 120).toInt()
                     canvas.drawCircle(x - ox, y - oy, dp(12) * (1f - j * 0.08f), fill)
                 }
@@ -570,9 +621,10 @@ internal class GlyphView(c: Context) : View(c) {
 
 /** The pill's stop button: a soft round-ended chip with a small rounded square drawn in the theme red. */
 internal class StopView(c: Context, onClick: () -> Unit) : View(c) {
-    private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x26FFFFFF }
-    private val sq = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF9B9B.toInt() }
+    private val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = OverlayTheme.DARK.stopBg }
+    private val sq = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = OverlayTheme.DARK.stopGlyph }
     init { isClickable = true; contentDescription = "Stop"; setOnClickListener { onClick() } }
+    fun applyPalette(p: OverlayTheme.Palette) { bg.color = p.stopBg; sq.color = p.stopGlyph; invalidate() }
     override fun onDraw(canvas: Canvas) {
         val d = resources.displayMetrics.density
         val h = height.toFloat()
@@ -595,6 +647,15 @@ internal class AnswerView(c: Context, private val confirm: Boolean, onClick: () 
         isClickable = true
         contentDescription = if (confirm) "Confirm" else "Cancel"
         setOnClickListener { onClick() }
+    }
+    fun applyPalette(p: OverlayTheme.Palette, strokePx: Int, radiusPx: Float) {
+        stroke.color = if (confirm) p.confirmGlyph else p.cancelGlyph
+        background = GradientDrawable().apply {
+            setColor(if (confirm) p.confirmBg else p.cancelBg)
+            cornerRadius = radiusPx
+            setStroke(strokePx, if (confirm) p.confirmStroke else p.cancelStroke)
+        }
+        invalidate()
     }
     override fun onDraw(canvas: Canvas) {
         val d = resources.displayMetrics.density

@@ -16,6 +16,7 @@
 # Manifest components (activities, services, receivers, providers such as UpdateFileProvider) are created by name.
 -keep class * extends android.app.Activity { public <init>(); }
 -keep class * extends android.app.Service { public <init>(); }
+-keep class * extends android.service.quicksettings.TileService { public <init>(); }
 -keep class * extends android.content.BroadcastReceiver { public <init>(); }
 -keep class * extends android.content.ContentProvider { public <init>(); }
 

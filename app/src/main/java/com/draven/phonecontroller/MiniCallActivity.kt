@@ -97,6 +97,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         open = true
+        SwypeTileService.requestSync(this)
         WakeWordService.pausedForCall = true
         WakeWordService.stop(this)
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
@@ -1008,6 +1009,7 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
     override fun onDestroy() {
         ended = true
         open = false
+        SwypeTileService.requestSync(this)
         main.removeCallbacksAndMessages(null)
         try { recognizer?.cancel(); recognizer?.destroy() } catch (_: Exception) { }
         try { ears?.release() } catch (_: Exception) { }

@@ -105,7 +105,7 @@ class LayoutManifestContractTest {
                 if (ctor == null || !Modifier.isPublic(ctor.modifiers)) problems += "<$kind $name>: no public no-arg constructor"
             }
         }
-        assertTrue("no manifest components checked", checked >= 8)
+        assertTrue("expected at least 9 manifest components (incl. SwypeTileService)", checked >= 9)
         if (problems.isNotEmpty()) fail(problems.joinToString("\n"))
     }
 
@@ -117,5 +117,16 @@ class LayoutManifestContractTest {
         assertTrue("proguard rules must keep (Context, AttributeSet) constructors of Views",
             text.contains("-keepclasseswithmembers class * extends android.view.View") &&
                 text.contains("public <init>(android.content.Context, android.util.AttributeSet)"))
+        assertTrue("proguard rules must keep TileService no-arg constructor",
+            text.contains("-keep class * extends android.service.quicksettings.TileService { public <init>(); }"))
+    }
+
+    @Test fun quickSettingsTileManifestContract() {
+        val manifest = File(mainDir(), "AndroidManifest.xml").readText()
+        assertTrue("SwypeTileService missing from manifest", manifest.contains("android:name=\".SwypeTileService\""))
+        assertTrue("SwypeTileService missing BIND_QUICK_SETTINGS_TILE permission",
+            manifest.contains("android.permission.BIND_QUICK_SETTINGS_TILE"))
+        assertTrue("SwypeTileService missing QS_TILE intent filter",
+            manifest.contains("android.service.quicksettings.action.QS_TILE"))
     }
 }
