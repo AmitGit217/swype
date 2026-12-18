@@ -1,7 +1,6 @@
 package com.draven.phonecontroller
 
 import android.accessibilityservice.AccessibilityService
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -9,14 +8,17 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
-import android.view.animation.DecelerateInterpolator
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -44,7 +46,9 @@ class Overlay(private val svc: AccessibilityService) {
     private var root: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
     private var iconView: GlyphView? = null
-    private var snapAnim: ValueAnimator? = null
+    private var motion: Motion? = null
+    private var scaleSpring: OverlayPhysics.Spring? = null
+    private var scaleFrame: Choreographer.FrameCallback? = null
     private var statusView: TextView? = null
     private var askBox: LinearLayout? = null
     private var askText: TextView? = null
@@ -59,15 +63,13 @@ class Overlay(private val svc: AccessibilityService) {
 
     private fun dp(v: Int) = (v * svc.resources.displayMetrics.density).toInt()
 
-    private fun pill(label: String, bg: Int, fg: Int, onClick: () -> Unit) = TextView(svc).apply {
-        text = label
-        textSize = 14f
-        setTextColor(fg)
-        gravity = Gravity.CENTER
-        try { typeface = svc.resources.getFont(R.font.inter_600) } catch (_: Exception) { }
-        setPadding(dp(14), dp(8), dp(14), dp(8))
-        background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(999).toFloat() }
-        setOnClickListener { onClick() }
+    /** Confirm / Cancel: a calm pill with a drawn rounded stroke (check green, cross red), no text glyphs. */
+    private fun answerPill(confirm: Boolean, onClick: () -> Unit) = AnswerView(svc, confirm, onClick).apply {
+        background = GradientDrawable().apply {
+            setColor(if (confirm) 0x2E16A34A else 0x1FFFFFFF)
+            cornerRadius = dp(999).toFloat()
+            if (confirm) setStroke(dp(1).coerceAtLeast(1), 0x5916A34A)
+        }
     }
 
     private fun ensure() {
@@ -98,10 +100,10 @@ class Overlay(private val svc: AccessibilityService) {
         }
         box.addView(at)
         val btns = LinearLayout(svc).apply { orientation = LinearLayout.HORIZONTAL }
-        btns.addView(pill("✕", 0x26FFFFFF, 0xFFF7F4EE.toInt()) { answer(false) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
-        btns.addView(pill("✓", 0xFFFF8A4C.toInt(), 0xFF0E1116.toInt()) { answer(true) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        btns.addView(answerPill(false) { answer(false) },
+            LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) })
+        btns.addView(answerPill(true) { answer(true) },
+            LinearLayout.LayoutParams(0, dp(42), 1f))
         box.addView(btns)
         r.addView(box)
         val p = WindowManager.LayoutParams(
@@ -115,19 +117,49 @@ class Overlay(private val svc: AccessibilityService) {
             val saved = svc.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             if (saved.contains(KEY_X)) { x = saved.getInt(KEY_X, x); y = saved.getInt(KEY_Y, y) }
         }
-        // Drag the pill out of the way; a tap still reaches ■.
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+        // Drag the pill out of the way; a plain tap is handed to the child under it (see tapChildAt).
+        // On release the pill springs to the edge in the flick's direction (OverlayPhysics).
+        val slop = ViewConfiguration.get(svc).scaledTouchSlop
+        var downX = 0f; var downY = 0f; var startLeft = 0; var startTop = 0; var moved = false
+        var tracker: VelocityTracker? = null
         r.setOnTouchListener { _, ev ->
+            val screenW = svc.resources.displayMetrics.widthPixels
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { snapAnim?.cancel(); downX = ev.rawX; downY = ev.rawY; startX = p.x; startY = p.y; moved = false; true }
+                MotionEvent.ACTION_DOWN -> {
+                    motion?.stop(); motion = null
+                    pressScale(r, OverlayPhysics.PRESSED_SCALE)
+                    tracker?.recycle(); tracker = VelocityTracker.obtain(); tracker?.addMovement(ev)
+                    downX = ev.rawX; downY = ev.rawY
+                    startLeft = OverlayPhysics.endXToLeft(p.x, screenW, r.width); startTop = p.y
+                    moved = false; true
+                }
                 MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(ev)
                     val dx = ev.rawX - downX; val dy = ev.rawY - downY
-                    if (Math.abs(dx) + Math.abs(dy) > dp(6)) moved = true
-                    if (moved) { p.x = (startX - dx).toInt(); p.y = (startY + dy).toInt().coerceAtLeast(0); try { wm.updateViewLayout(r, p) } catch (_: Exception) { } }
+                    if (Math.abs(dx) + Math.abs(dy) > slop) moved = true
+                    if (moved) {
+                        val (l, t) = OverlayPhysics.clampDrag(
+                            startLeft + dx, startTop + dy, screenW, svc.resources.displayMetrics.heightPixels,
+                            r.width, r.height, dp(4)
+                        )
+                        p.x = OverlayPhysics.leftToEndX(l.toInt(), screenW, r.width); p.y = t.toInt()
+                        try { wm.updateViewLayout(r, p) } catch (_: Exception) { }
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { if (moved) snapToEdge(r, p); moved }
-                else -> moved
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.addMovement(ev)
+                    tracker?.computeCurrentVelocity(1000)
+                    val vx = tracker?.xVelocity ?: 0f
+                    val vy = tracker?.yVelocity ?: 0f
+                    tracker?.recycle(); tracker = null
+                    pressScale(r, 1f)
+                    if (moved) springToEdge(r, p, if (ev.actionMasked == MotionEvent.ACTION_UP) vx else 0f, if (ev.actionMasked == MotionEvent.ACTION_UP) vy else 0f)
+                    else if (ev.actionMasked == MotionEvent.ACTION_UP) tapChildAt(r, ev.x, ev.y)
+                    moved = false
+                    true
+                }
+                else -> true
             }
         }
         try { wm.addView(r, p) } catch (e: Exception) { StepLog.add("✗ Overlay failed: " + e.message); return }
@@ -182,36 +214,104 @@ class Overlay(private val svc: AccessibilityService) {
             answer(false)
             root?.let { try { wm.removeView(it) } catch (_: Exception) { } }
             ink?.let { try { wm.removeView(it) } catch (_: Exception) { } }
-            snapAnim?.cancel(); snapAnim = null
+            motion?.stop(); motion = null
+            stopScaleSpring(root)
             root = null; params = null; iconView = null; statusView = null; askBox = null; askText = null; ink = null
         }
     }
 
     /**
-     * After a drag, the pill glides to the nearer side edge (decelerate) and its place is remembered,
+     * After a drag, the pill glides to an edge on a lightly damped spring that keeps the finger's momentum,
+     * so a flick carries it across and it settles softly instead of stopping dead. Its place is remembered,
      * so it stays out of the way and comes back there next time.
      */
-    private fun snapToEdge(r: View, p: WindowManager.LayoutParams) {
-        val screenW = svc.resources.displayMetrics.widthPixels
-        val screenH = svc.resources.displayMetrics.heightPixels
+    private fun springToEdge(r: View, p: WindowManager.LayoutParams, vx: Float, vy: Float) {
+        val dm = svc.resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
         val w = if (r.width > 0) r.width else dp(120)
         val margin = dp(12)
-        // x is measured from the right edge (gravity END).
-        val onRight = p.x + w / 2 <= screenW / 2
-        val targetX = if (onRight) margin else (screenW - w - margin).coerceAtLeast(margin)
-        val targetY = p.y.coerceIn(margin, (screenH - r.height - margin * 4).coerceAtLeast(margin))
-        svc.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_X, targetX).putInt(KEY_Y, targetY).apply()
-        val fromX = p.x; val fromY = p.y
-        snapAnim?.cancel()
-        snapAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 260; interpolator = DecelerateInterpolator(1.6f)
-            addUpdateListener {
-                val t = it.animatedValue as Float
-                p.x = (fromX + (targetX - fromX) * t).toInt(); p.y = (fromY + (targetY - fromY) * t).toInt()
-                try { wm.updateViewLayout(r, p) } catch (_: Exception) { }
-            }
-            start()
+        val left = OverlayPhysics.endXToLeft(p.x, screenW, w).toFloat()
+        val targetLeft = OverlayPhysics.snapTargetLeft(left, vx, screenW, w, margin, flingMin = dp(220).toFloat())
+        val targetTop = OverlayPhysics.snapTargetTop(p.y.toFloat(), vy, screenH, r.height, margin)
+        svc.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_X, OverlayPhysics.leftToEndX(targetLeft, screenW, w)).putInt(KEY_Y, targetTop).apply()
+        motion?.stop()
+        val sx = OverlayPhysics.Spring(
+            left, OverlayPhysics.snapStartVelocity(left, targetLeft.toFloat(), vx), targetLeft.toFloat(), omega = 15f, zeta = 0.82f
+        )
+        val sy = OverlayPhysics.Spring(
+            p.y.toFloat(), OverlayPhysics.snapStartVelocity(p.y.toFloat(), targetTop.toFloat(), vy, maxSpeed = 3000f),
+            targetTop.toFloat(), omega = 15f, zeta = 0.9f
+        )
+        motion = Motion(r, p, sx, sy, screenW, w).also { it.start() }
+    }
+
+    /** Frame-by-frame spring driver for the pill's window position. */
+    private inner class Motion(
+        private val r: View, private val p: WindowManager.LayoutParams,
+        private val sx: OverlayPhysics.Spring, private val sy: OverlayPhysics.Spring,
+        private val screenW: Int, private val w: Int,
+    ) : Choreographer.FrameCallback {
+        private var last = 0L
+        private var running = false
+        fun start() { running = true; last = 0L; Choreographer.getInstance().postFrameCallback(this) }
+        fun stop() { running = false; Choreographer.getInstance().removeFrameCallback(this) }
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running || root !== r) return
+            val dt = if (last == 0L) 1f / 60f else ((frameTimeNanos - last) / 1e9f).coerceIn(0.001f, 0.05f)
+            last = frameTimeNanos
+            sx.step(dt); sy.step(dt)
+            val done = sx.settled() && sy.settled(velEps = 6f)
+            val left = if (done) sx.target else sx.value
+            val top = if (done) sy.target else sy.value
+            p.x = OverlayPhysics.leftToEndX(Math.round(left), screenW, w); p.y = Math.round(top)
+            try { wm.updateViewLayout(r, p) } catch (_: Exception) { }
+            if (done) running = false else Choreographer.getInstance().postFrameCallback(this)
         }
+    }
+
+    /** Subtle press: shrink to 0.96 while held, spring back to 1.0 on release. */
+    private fun pressScale(r: View, to: Float) {
+        scaleFrame?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        val spring = OverlayPhysics.Spring(
+            r.scaleX, scaleSpring?.velocity ?: 0f, to,
+            omega = if (to < 1f) 40f else 22f, zeta = if (to < 1f) 1f else 0.6f
+        )
+        scaleSpring = spring
+        var last = 0L
+        val cb = object : Choreographer.FrameCallback {
+            override fun doFrame(t: Long) {
+                if (root !== r) return
+                val dt = if (last == 0L) 1f / 60f else ((t - last) / 1e9f).coerceIn(0.001f, 0.05f)
+                last = t
+                spring.step(dt)
+                if (spring.settled(posEps = 0.002f, velEps = 0.05f)) { r.scaleX = to; r.scaleY = to; return }
+                r.scaleX = spring.value; r.scaleY = spring.value
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+        scaleFrame = cb
+        Choreographer.getInstance().postFrameCallback(cb)
+    }
+
+    private fun stopScaleSpring(r: View?) {
+        scaleFrame?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        scaleFrame = null; scaleSpring = null
+        r?.let { it.scaleX = 1f; it.scaleY = 1f }
+    }
+
+    /** The root owns the touch stream while dragging, so a plain tap is handed to the clickable child under it. */
+    private fun tapChildAt(v: View, x: Float, y: Float): Boolean {
+        if (v is ViewGroup) {
+            for (i in v.childCount - 1 downTo 0) {
+                val c = v.getChildAt(i)
+                if (c.visibility != View.VISIBLE) continue
+                val cx = x - c.left; val cy = y - c.top
+                if (cx >= 0 && cy >= 0 && cx < c.width && cy < c.height && tapChildAt(c, cx, cy)) return true
+            }
+        }
+        return v.isClickable && v.performClick()
     }
 
     private fun answer(ok: Boolean) {
@@ -222,7 +322,7 @@ class Overlay(private val svc: AccessibilityService) {
         p?.invoke(ok)
     }
 
-    /** Blocks the calling (worker) thread until the user taps ✓ or ✕. Times out as Cancel. */
+    /** Blocks the calling (worker) thread until the user taps Confirm or Cancel. Times out as Cancel. */
     fun ask(question: String, timeoutSec: Long = 120): Boolean {
         val latch = CountDownLatch(1)
         var result = false
@@ -479,5 +579,38 @@ internal class StopView(c: Context, onClick: () -> Unit) : View(c) {
         canvas.drawRoundRect(RectF(0f, 0f, width.toFloat(), h), h / 2f, h / 2f, bg)
         val a = 5f * d
         canvas.drawRoundRect(RectF(width / 2f - a, h / 2f - a, width / 2f + a, h / 2f + a), 2f * d, 2f * d, sq)
+    }
+}
+
+/** Confirm (drawn green check) or Cancel (drawn red cross) for the overlay question, with rounded vector strokes. */
+internal class AnswerView(c: Context, private val confirm: Boolean, onClick: () -> Unit) : View(c) {
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = if (confirm) 0xFF16A34A.toInt() else 0xFFDC2626.toInt()
+    }
+    private val path = Path()
+    init {
+        isClickable = true
+        contentDescription = if (confirm) "Confirm" else "Cancel"
+        setOnClickListener { onClick() }
+    }
+    override fun onDraw(canvas: Canvas) {
+        val d = resources.displayMetrics.density
+        val cx = width / 2f; val cy = height / 2f
+        val u = 9f * d // half-size of the 18dp glyph
+        stroke.strokeWidth = 2.4f * d
+        path.reset()
+        if (confirm) {
+            path.moveTo(cx - u * 0.85f, cy + u * 0.05f)
+            path.lineTo(cx - u * 0.25f, cy + u * 0.62f)
+            path.lineTo(cx + u * 0.9f, cy - u * 0.6f)
+        } else {
+            val a = u * 0.62f
+            path.moveTo(cx - a, cy - a); path.lineTo(cx + a, cy + a)
+            path.moveTo(cx + a, cy - a); path.lineTo(cx - a, cy + a)
+        }
+        canvas.drawPath(path, stroke)
     }
 }

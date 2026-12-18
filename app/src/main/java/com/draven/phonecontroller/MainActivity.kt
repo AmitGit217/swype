@@ -44,6 +44,8 @@ class MainActivity : Activity() {
     private lateinit var modelSetupBox: View
     private lateinit var modelSetupLine: TextView
     private lateinit var modelProgress: android.widget.ProgressBar
+    private lateinit var updatePill: UpdatePillView
+    private val updateListener: () -> Unit = { updatePill.bind(AppUpdater.ui) }
     private lateinit var settingsBox: View
     private lateinit var taskBox: View
     private lateinit var wakeSwitch: Switch
@@ -84,6 +86,8 @@ class MainActivity : Activity() {
         modelSetupBox = findViewById(R.id.modelSetupBox)
         modelSetupLine = findViewById(R.id.modelSetupLine)
         modelProgress = findViewById(R.id.modelProgress)
+        updatePill = findViewById(R.id.updatePill)
+        updatePill.setOnClickListener { Haptics.tap(it); AppUpdater.tap(this) }
         settingsBox = findViewById(R.id.settingsBox)
         taskBox = findViewById(R.id.taskBox)
         task = findViewById(R.id.task)
@@ -206,6 +210,10 @@ class MainActivity : Activity() {
         super.onResume()
         resumed = true
         StepLog.addListener(logListener)
+        AppUpdater.addListener(updateListener)
+        updatePill.bind(AppUpdater.ui)
+        AppUpdater.onResume(this)
+        AppUpdater.check(this)
         ControllerService.onRemoteState = remoteListener
         ControllerService.instance?.mini?.onChange = remoteListener
         WakeWordService.onState = wakeListener
@@ -219,6 +227,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         resumed = false
         StepLog.removeListener(logListener)
+        AppUpdater.removeListener(updateListener)
         if (ControllerService.onRemoteState === remoteListener) ControllerService.onRemoteState = null
         if (WakeWordService.onState === wakeListener) WakeWordService.onState = null
         super.onPause()

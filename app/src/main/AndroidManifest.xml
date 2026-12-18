@@ -3,6 +3,8 @@
 
     <!-- Model calls with the user's own key, the optional 127.0.0.1 endpoint, and the remote relay -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 1-tap in-app updater: lets Swype open the system install sheet for a downloaded release -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- One-tap "keep Swype awake" so remote control works with the screen off -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
@@ -117,6 +119,12 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <service
             android:name=".ModelDownloadService"
             android:exported="false"

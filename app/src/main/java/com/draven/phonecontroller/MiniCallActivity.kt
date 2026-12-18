@@ -273,11 +273,16 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         if (orbMode == "listening" || orbMode == "hearing") updateOrbEnergy(level)
     }
 
+    private var orbShownColors = orbColors("idle").copyOf()
+
+    /**
+     * Smooth orb state change: colours cross-fade and the breathing range/tempo eases from wherever the orb is
+     * now (no jump, no restart flash) into listening / speaking / thinking.
+     */
     private fun orbState(s: String) {
+        val changed = s != orbMode
         orbMode = s
         if (s == "thinking" || s == "idle") orbEnergy = 0f
-        (orb.background as? GradientDrawable)?.colors = orbColors(s)
-        orbAnim?.cancel()
         val (from, to, ms) = when (s) {
             "listening" -> Triple(0.86f, 0.98f, 1500L)
             "hearing" -> Triple(0.96f, 1.06f, 340L)
@@ -285,12 +290,54 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
             "thinking" -> Triple(0.80f, 0.88f, 800L)
             else -> Triple(0.80f, 0.80f, 1000L)
         }
-        orb.alpha = if (s == "thinking" || s == "idle") 0.58f else 0.90f
-        orbAnim = ValueAnimator.ofFloat(from, to).apply {
+        val targetAlpha = if (s == "thinking" || s == "idle") 0.58f else 0.90f
+        orbAnim?.cancel()
+        if (!changed) {
+            (orb.background as? GradientDrawable)?.colors = orbColors(s)
+            orbShownColors = orbColors(s).copyOf()
+            orb.alpha = targetAlpha
+            orbAnim = breathe(from, to, ms)
+            return
+        }
+        val startColors = orbShownColors.copyOf()
+        val endColors = orbColors(s)
+        val startScale = orbBaseScale
+        val startAlpha = orb.alpha
+        val began = android.os.SystemClock.uptimeMillis()
+        val ease = 280L
+        orbAnim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = ms; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE
-            addUpdateListener { orbBaseScale = it.animatedValue as Float; applyOrbScale() }
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                val k = ((android.os.SystemClock.uptimeMillis() - began).toFloat() / ease).coerceIn(0f, 1f)
+                val e = 1f - (1f - k) * (1f - k) * (1f - k) // ease-out cubic
+                if (k < 1f) {
+                    val mixed = IntArray(endColors.size) { i -> blend(startColors[i], endColors[i], e) }
+                    orbShownColors = mixed
+                    (orb.background as? GradientDrawable)?.colors = mixed
+                    orb.alpha = startAlpha + (targetAlpha - startAlpha) * e
+                } else if (!orbShownColors.contentEquals(endColors)) {
+                    orbShownColors = endColors.copyOf()
+                    (orb.background as? GradientDrawable)?.colors = endColors
+                    orb.alpha = targetAlpha
+                }
+                val breath = from + (to - from) * t
+                orbBaseScale = startScale + (breath - startScale) * e
+                applyOrbScale()
+            }
             start()
         }
+    }
+
+    private fun breathe(from: Float, to: Float, ms: Long) = ValueAnimator.ofFloat(from, to).apply {
+        duration = ms; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE
+        addUpdateListener { orbBaseScale = it.animatedValue as Float; applyOrbScale() }
+        start()
+    }
+
+    private fun blend(a: Int, b: Int, t: Float): Int {
+        fun ch(shift: Int) = (((a ushr shift) and 0xFF) + ((((b ushr shift) and 0xFF) - ((a ushr shift) and 0xFF)) * t)).toInt().coerceIn(0, 255)
+        return (ch(24) shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
     }
 
     private fun addLine(who: String, text: String) {
