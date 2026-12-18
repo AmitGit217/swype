@@ -22,8 +22,8 @@ android {
         applicationId = "com.draven.phonecontroller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 19
-        versionName = "0.3.16"
+        versionCode = 20
+        versionName = "0.3.17"
         // Phones are arm64; leaving out x86_64 keeps the LiteRT-LM runtime from doubling the download.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
