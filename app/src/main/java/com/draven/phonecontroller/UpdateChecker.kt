@@ -23,7 +23,9 @@ object UpdateChecker {
      * "v0.3.14", "0.3.14", "Swype 0.3.14", "0.3" -> Version. Pre-release / build suffixes ("0.3.14-rc1")
      * are dropped. Tags that are not versions (e.g. the "models-v1" asset release) give null.
      */
-    fun parseVersion(raw: String?): Version? {
+    fun parseVersion(raw: String?): Version? = SwypeCore.parseVersion(raw)
+
+    internal fun parseVersionKotlin(raw: String?): Version? {
         val t = raw?.trim() ?: return null
         // Optional "Swype" prefix, optional "v", 1-3 numeric parts, optional -suffix. Anything else (models-v1) is not a version.
         val m = Regex("""(?:swype\s+)?v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?""", RegexOption.IGNORE_CASE).matchEntire(t)
@@ -57,7 +59,9 @@ object UpdateChecker {
     fun parseRelease(json: String): Release? = try { parseRelease(JSONObject(json)) } catch (_: Exception) { null }
 
     /** A release list -> the highest-versioned APK release (robust if /releases/latest is the models release). */
-    fun newestInList(json: String): Release? = try {
+    fun newestInList(json: String): Release? = SwypeCore.newestRelease(json)
+
+    internal fun newestInListKotlin(json: String): Release? = try {
         val arr = JSONArray(json)
         (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseRelease) }.maxByOrNull { it.version }
     } catch (_: Exception) { null }

@@ -18,3 +18,6 @@
 -keep class * extends android.app.Service { public <init>(); }
 -keep class * extends android.content.BroadcastReceiver { public <init>(); }
 -keep class * extends android.content.ContentProvider { public <init>(); }
+
+# Rust swype-core native library (libswype_core.so) calls JNI exports on SwypeCore by exact name.
+-keep class com.draven.phonecontroller.SwypeCore { *; }

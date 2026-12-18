@@ -53,7 +53,9 @@ If the task is finished or impossible, reply done.
         return sb.toString()
     }
 
-    fun parse(raw: String): AgentAction {
+    fun parse(raw: String): AgentAction = SwypeCore.parseAction(raw)
+
+    internal fun parseKotlin(raw: String): AgentAction {
         val start = raw.indexOf('{')
         val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return AgentAction.Invalid("no JSON object")
