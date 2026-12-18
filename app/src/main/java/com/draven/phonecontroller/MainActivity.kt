@@ -41,6 +41,9 @@ class MainActivity : Activity() {
     private lateinit var mainBox: View
     private lateinit var stateDot: ImageView
     private lateinit var stateLine: TextView
+    private lateinit var modelSetupBox: View
+    private lateinit var modelSetupLine: TextView
+    private lateinit var modelProgress: android.widget.ProgressBar
     private lateinit var settingsBox: View
     private lateinit var taskBox: View
     private lateinit var wakeSwitch: Switch
@@ -53,6 +56,7 @@ class MainActivity : Activity() {
     private val logListener: () -> Unit = { refreshLog(); refreshStatus() }
     private val remoteListener: () -> Unit = { refreshStatus() }
     private val wakeListener: () -> Unit = { runOnUiThread { refreshStatus() } }
+    private val modelListener: () -> Unit = { runOnUiThread { refreshModelSetup() } }
 
     private var resumed = false
     /** Setup was on screen during this visit, so finishing it shows a short "Ready". */
@@ -77,6 +81,9 @@ class MainActivity : Activity() {
         mainBox = findViewById(R.id.mainBox)
         stateDot = findViewById(R.id.stateDot)
         stateLine = findViewById(R.id.stateLine)
+        modelSetupBox = findViewById(R.id.modelSetupBox)
+        modelSetupLine = findViewById(R.id.modelSetupLine)
+        modelProgress = findViewById(R.id.modelProgress)
         settingsBox = findViewById(R.id.settingsBox)
         taskBox = findViewById(R.id.taskBox)
         task = findViewById(R.id.task)
@@ -87,7 +94,24 @@ class MainActivity : Activity() {
         wakeLine = findViewById(R.id.wakeLine)
         wakeNameField = findViewById(R.id.wakeNameField)
 
-        findViewById<View>(R.id.callMini).setOnClickListener { startActivity(Intent(this, MiniCallActivity::class.java)) }
+        findViewById<View>(R.id.callMini).setOnClickListener {
+            if (!ModelDownloader.allReady(this)) {
+                if (ModelDownloader.state == ModelDownloader.State.ERROR) {
+                    toast("Model setup paused · Retrying…")
+                    ModelDownloader.retry(this)
+                } else {
+                    ModelDownloader.ensureAll(this)
+                    toast("Finishing one-time model setup… " + ModelDownloader.percent + "%")
+                }
+                return@setOnClickListener
+            }
+            startActivity(Intent(this, MiniCallActivity::class.java))
+        }
+        modelSetupBox.setOnClickListener {
+            if (ModelDownloader.state == ModelDownloader.State.ERROR) {
+                ModelDownloader.retry(this)
+            }
+        }
         findViewById<View>(R.id.stop).setOnClickListener {
             ControllerService.instance?.stopTask() ?: toast("Nothing running")
         }
@@ -324,6 +348,28 @@ class MainActivity : Activity() {
         }
         wakeNameField.hint = if (Prefs.botName(this).isBlank()) "Your AI's name" else "Default: " + Prefs.botLabel(this)
         refreshSetup()
+        refreshModelSetup()
+    }
+
+    private fun refreshModelSetup() {
+        if (ModelDownloader.allReady(this)) {
+            modelSetupBox.visibility = View.GONE
+            return
+        }
+        val st = ModelDownloader.state
+        if (st == ModelDownloader.State.IDLE || st == ModelDownloader.State.READY) {
+            modelSetupBox.visibility = View.GONE
+            return
+        }
+        modelSetupBox.visibility = View.VISIBLE
+        modelSetupLine.text = ModelDownloader.statusLine()
+        val isErr = st == ModelDownloader.State.ERROR
+        modelProgress.visibility = if (isErr) View.GONE else View.VISIBLE
+        if (!isErr) {
+            val pct = ModelDownloader.percent.coerceIn(0, 100)
+            modelProgress.isIndeterminate = pct == 0
+            modelProgress.progress = pct
+        }
     }
 
     /** The connected AI's name for the middle of a sentence ("your AI" before one named itself). */

@@ -40,8 +40,16 @@ object LocalModel {
     fun file(c: Context) = File(dir(c), FILE)
     private fun part(c: Context) = File(dir(c), FILE + ".part")
 
-    /** The model has been copied out of the APK into the app's storage and is complete. */
+    /** The model is present in files/models (downloaded once or kept from 0.3.9–0.3.12) and complete. */
     fun isExtracted(c: Context): Boolean = file(c).let { it.isFile && it.length() == BYTES }
+
+    /** True only for optional bundled (-PbundleModels=true) APKs that carry the model in assets/. */
+    fun hasBundledAsset(c: Context): Boolean = try {
+        c.assets.openFd(ASSET).close(); true
+    } catch (_: Throwable) { false }
+
+    /** Ready on disk or bundled in the APK. */
+    fun isAvailable(c: Context): Boolean = isExtracted(c) || hasBundledAsset(c)
 
     fun isReady(): Boolean = engine?.isInitialized() == true
 
@@ -51,12 +59,17 @@ object LocalModel {
         loading -> "Loading " + NAME + "…"
         loadError.isNotBlank() -> NAME + " · " + loadError
         isExtracted(c) -> NAME + " · on this phone"
-        else -> NAME + " · included in the app"
+        hasBundledAsset(c) -> NAME + " · included in the app"
+        else -> NAME + " · downloading once"
     }
 
-    /** Copies the bundled model from the APK into files/models once. Returns true when the file is ready. */
+    /** Ensures the model file is in files/models (reuses existing/downloaded copy, or extracts from APK assets if bundled). */
     fun ensureExtracted(c: Context): Boolean {
         if (isExtracted(c)) return true
+        if (!hasBundledAsset(c)) {
+            loadError = "AI brain still setting up"
+            return false
+        }
         preparing = true; copied = 0
         val p = part(c)
         return try {

@@ -105,6 +105,12 @@ class MiniCallActivity : Activity(), RecognitionListener, Ears.Listener {
         volumeControlStream = android.media.AudioManager.STREAM_VOICE_CALL
         pendingFirst = intent?.getStringExtra(EXTRA_REQUEST)?.trim()?.ifBlank { null }
         warmModel()
+        if (!VoiceModels.ready(this)) {
+            ModelDownloader.ensureAll(this)
+            android.widget.Toast.makeText(this, "Finishing one-time model setup… " + ModelDownloader.percent + "%", android.widget.Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         VoiceModels.warm(this)
         CallMicService.start(this)
         CallAudio.begin(this)

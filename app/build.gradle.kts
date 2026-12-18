@@ -9,6 +9,9 @@ plugins {
 
 // Screen renders for design review: gradle -Psnapshots recordPaparazziDebug (off for normal builds).
 val snapshots = project.hasProperty("snapshots")
+// Default is the slim APK (~25-35 MB) that downloads models once into filesDir.
+// Pass -PbundleModels=true to build a full offline APK with models packed inside.
+val bundleModels = project.findProperty("bundleModels")?.toString()?.toBoolean() == true
 if (snapshots) apply(plugin = "app.cash.paparazzi")
 
 android {
@@ -19,8 +22,8 @@ android {
         applicationId = "com.draven.phonecontroller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "0.3.12"
+        versionCode = 16
+        versionName = "0.3.13"
         // Phones are arm64; leaving out x86_64 keeps the LiteRT-LM runtime from doubling the download.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -39,7 +42,12 @@ android {
     packaging { jniLibs { useLegacyPackaging = true } }
     // The bundled Qwen3 model is stored uncompressed so the app can copy it out quickly on first use.
     // The voice models (Whisper, Piper, Silero VAD) are read straight from the APK by sherpa-onnx, so they stay uncompressed too.
-    androidResources { noCompress += listOf("litertlm", "onnx", "zip") }
+    androidResources {
+        noCompress += listOf("litertlm", "onnx", "zip")
+        if (!bundleModels) {
+            ignoreAssetsPattern = "*.litertlm:voice:!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~"
+        }
+    }
     kotlinOptions {
         jvmTarget = "17"
         // LiteRT-LM 0.21 is built with Kotlin 2.4; its JVM bytecode is standard, only the metadata is newer.
@@ -87,7 +95,18 @@ fun fetchCached(url: String, name: String): File {
     return f
 }
 
+val fetchSherpa by tasks.registering {
+    description = "Fetches the sherpa-onnx Android AAR (once) into app/libs."
+    outputs.upToDateWhen { file("libs/$sherpaAar").isFile }
+    doLast {
+        file("libs").mkdirs()
+        val aar = file("libs/$sherpaAar")
+        if (!aar.isFile) fetchCached("$releases/v$sherpaVersion/$sherpaAar", sherpaAar).copyTo(aar, overwrite = true)
+    }
+}
+
 val fetchVoice by tasks.registering {
+    dependsOn(fetchSherpa)
     description = "Fetches the offline voice models and the sherpa-onnx library (once)."
     val stamp = File(voiceAssets, "VERSION")
     outputs.upToDateWhen { stamp.isFile && file("libs/$sherpaAar").isFile }
@@ -138,4 +157,4 @@ val fetchVoice by tasks.registering {
         stamp.writeText("sherpa-onnx $sherpaVersion; whisper-base int8; piper libritts_r/sharvard int8; silero vad\n")
     }
 }
-tasks.named("preBuild") { dependsOn(fetchVoice) }
+tasks.named("preBuild") { dependsOn(if (bundleModels) fetchVoice else fetchSherpa) }
